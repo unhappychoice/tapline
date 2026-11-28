@@ -56,9 +56,13 @@ pub struct SelectorState {
     scroll: usize,
     indices: Vec<usize>,
     /// Case-folded title/subtitle/artist for each chart, keyed by index into
-    /// the `charts` slice passed to `refresh`. Invalidated on each scan and
-    /// reused across search keystrokes within the same collection.
+    /// the current visit's chart slice. Invalidated on each visit or scan and
+    /// reused across search keystrokes.
     case_folded_cache: Vec<(String, String, String)>,
+    /// The results store this selector run already loaded to show progress,
+    /// kept so the next completed attempt can merge and save into it
+    /// directly instead of rereading and reparsing the whole file.
+    records: Option<crate::results::Store>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -73,6 +77,12 @@ impl SelectorState {
     pub fn scan(&mut self, root: &Path) -> Vec<ChartEntry> {
         self.case_folded_cache.clear();
         self.discovery.scan(root, &crate::bms::random_seed)
+    }
+
+    /// Returns the results store loaded for this selector run, if any, so a
+    /// completed attempt can reuse it when saving instead of reloading the file.
+    pub fn records_mut(&mut self) -> Option<&mut crate::results::Store> {
+        self.records.as_mut()
     }
 
     pub fn refresh_changed_chart(&mut self, path: &Path) {
@@ -221,9 +231,8 @@ pub fn run_with_state(
         return Ok(None);
     }
     let records_path = crate::results::data_path();
-    let progress = load_progress(charts, records_path.as_deref());
-    state.editing = false;
-    state.refresh(charts);
+    let (progress, store) = load_progress(charts, records_path.as_deref());
+    state.records = store;
     let audio = crate::audio::preview_output(!no_audio);
     let mut preview = audio
         .as_ref()
@@ -257,6 +266,9 @@ fn run_loop(
     mut input: impl FnMut() -> std::io::Result<Option<Event>>,
     mut preview: impl FnMut(Option<usize>, Option<&Path>),
 ) -> Result<Option<ChartEntry>> {
+    state.editing = false;
+    state.case_folded_cache.clear();
+    state.refresh(charts);
     let mut frame = SelectorFrame::default();
     loop {
         let selected = state.selected();
@@ -293,14 +305,18 @@ fn run_loop(
     }
 }
 
-fn load_progress(charts: &[ChartEntry], records_path: Option<&Path>) -> Vec<String> {
+fn load_progress(
+    charts: &[ChartEntry],
+    records_path: Option<&Path>,
+) -> (Vec<String>, Option<crate::results::Store>) {
     let Some(store) = records_path.and_then(|path| crate::results::Store::load(path).ok()) else {
-        return vec!["[RECORDS UNAVAILABLE]".into(); charts.len()];
+        return (vec!["[RECORDS UNAVAILABLE]".into(); charts.len()], None);
     };
-    charts
+    let progress = charts
         .iter()
         .map(|chart| format_progress(store.get(&chart.identity)))
-        .collect()
+        .collect();
+    (progress, Some(store))
 }
 
 #[derive(Default)]
@@ -596,6 +612,76 @@ mod tests {
         KeyEvent::new_with_kind(code, event::KeyModifiers::NONE, kind)
     }
 
+    fn visit(
+        state: &mut SelectorState,
+        charts: &[ChartEntry],
+        keys: impl IntoIterator<Item = KeyCode>,
+    ) -> Option<ChartEntry> {
+        let mut keys = keys.into_iter();
+        run_loop(
+            &mut Vec::new(),
+            charts,
+            state,
+            &vec!["[UNPLAYED]".into(); charts.len()],
+            || Ok((100, 12)),
+            || {
+                Ok(Some(Event::Key(key_event(
+                    keys.next().unwrap(),
+                    KeyEventKind::Press,
+                ))))
+            },
+            |_, _| {},
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn selector_visits_search_current_metadata_after_same_length_replacement() {
+        let mut old = meta("Alpha");
+        old.meta.subtitle = "Acoustic".into();
+        old.meta.artist = "Original".into();
+        let mut new = meta("Beta");
+        new.meta.subtitle = "Remix".into();
+        new.meta.artist = "Updated".into();
+        let mut state = SelectorState::default();
+        assert!(visit(&mut state, &[old], [KeyCode::Esc]).is_none());
+
+        let charts = [new];
+        for (query, expected) in [
+            ("alpha", None),
+            ("acoustic", None),
+            ("original", None),
+            ("BETA", Some("Beta")),
+            ("REMIX", Some("Beta")),
+            ("UPDATED", Some("Beta")),
+        ] {
+            let keys = [KeyCode::Char('c'), KeyCode::Char('/')]
+                .into_iter()
+                .chain(query.chars().map(KeyCode::Char))
+                .chain([KeyCode::Enter, KeyCode::Enter, KeyCode::Esc]);
+            let selected = visit(&mut state, &charts, keys);
+            assert_eq!(
+                selected.as_ref().map(|chart| chart.title.as_str()),
+                expected,
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn selector_visits_keep_search_matches_aligned_with_reordered_charts() {
+        let mut charts = [meta("Alpha"), meta("Beta")];
+        let mut state = SelectorState {
+            query: "alpha".into(),
+            ..Default::default()
+        };
+        assert!(visit(&mut state, &charts, [KeyCode::Esc]).is_none());
+        charts.swap(0, 1);
+
+        let selected = visit(&mut state, &charts, [KeyCode::Enter, KeyCode::Esc]).unwrap();
+        assert_eq!(selected.path, charts[1].path);
+    }
+
     #[test]
     fn hidden_list_blocks_selection_until_resize_redraws_it() {
         use std::cell::Cell;
@@ -687,7 +773,6 @@ mod tests {
         charts[0].meta.preview = Some("alpha.wav".into());
         charts[1].meta.preview = Some("beta.wav".into());
         let mut state = SelectorState::default();
-        state.refresh(&charts);
         let mut out = Vec::new();
         let mut keys = [
             KeyCode::Down,
@@ -756,6 +841,39 @@ mod tests {
         assert_eq!(state.handle_key(repeat, &charts), SelectorAction::None);
         assert_eq!(state.handle_key(repeat, &charts), SelectorAction::None);
         assert_eq!(state.handle_key(press, &charts), SelectorAction::Play(0));
+    }
+
+    #[test]
+    fn selector_caches_the_loaded_store_for_a_completed_attempts_save() {
+        let dir = tempdir();
+        let path = dir.join("results.json");
+        let chart = meta("Alpha");
+        let (progress, store) = load_progress(std::slice::from_ref(&chart), Some(&path));
+        assert_eq!(progress, ["[UNPLAYED]"]);
+        let mut state = SelectorState {
+            records: store,
+            ..Default::default()
+        };
+        let store = state
+            .records_mut()
+            .expect("selector should cache the store it loaded");
+        let mut game = crate::game::Game::new(crate::chart::built_in(120.0, 0.0));
+        game.completed = true;
+        game.score = 100;
+        assert!(
+            crate::results::update_cached(store, &path, &chart.identity, &game, false)
+                .unwrap()
+                .is_none()
+        );
+        let best_score = state
+            .records_mut()
+            .unwrap()
+            .get(&chart.identity)
+            .unwrap()
+            .best
+            .score;
+        assert_eq!(best_score, 100);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
