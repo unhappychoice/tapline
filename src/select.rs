@@ -311,13 +311,10 @@ fn run_loop(
         };
         match input {
             Event::Resize(..) => frame.invalidate(),
-            Event::Key(key) if list_rows(frame_size.1).is_empty() => {
-                if key.kind == KeyEventKind::Press
-                    && matches!(key.code, KeyCode::Esc | KeyCode::Char('q' | 'Q'))
-                {
-                    return Ok(None);
-                }
-            }
+            Event::Key(key)
+                if list_rows(frame_size.1).is_empty()
+                    && !state.editing
+                    && !matches!(key.code, KeyCode::Esc | KeyCode::Char('q' | 'Q')) => {}
             Event::Key(key) => match state.handle_key(key, charts) {
                 SelectorAction::None => {}
                 SelectorAction::Redraw => frame.invalidate(),
@@ -426,7 +423,11 @@ fn draw_frame(
 
     let list = list_rows(rows);
     if list.is_empty() {
-        let notice = "Resize terminal to show charts. Esc quit";
+        let notice = if state.editing {
+            "Resize terminal to show charts. Esc / Enter finish search"
+        } else {
+            "Resize terminal to show charts. Esc quit"
+        };
         queue!(
             out,
             cursor::MoveTo(0, rows.saturating_sub(1) / 2),
@@ -769,6 +770,51 @@ mod tests {
         let (hidden, resized) = after_notice.split_once("T A P L I N E").unwrap();
         assert!(!hidden.contains('▸'));
         assert!(resized.contains("▸ [5K NORMAL Lv3 BPM140]  Beta"));
+    }
+
+    #[test]
+    fn search_editing_controls_work_after_the_list_is_hidden() {
+        use std::cell::Cell;
+
+        let charts = [meta("Aqq"), meta("Beta")];
+        for finish in [KeyCode::Esc, KeyCode::Enter] {
+            let mut state = SelectorState::default();
+            let rows = Cell::new(8);
+            let press = |code| Event::Key(key_event(code, KeyEventKind::Press));
+            let mut inputs = [
+                press(KeyCode::Char('/')),
+                press(KeyCode::Char('A')),
+                Event::Resize(80, 7),
+                press(KeyCode::Char('q')),
+                press(KeyCode::Char('Q')),
+                press(finish),
+                press(KeyCode::Enter),
+                Event::Resize(80, 8),
+                press(KeyCode::Enter),
+            ]
+            .into_iter();
+            let selected = run_loop(
+                &mut Vec::new(),
+                &charts,
+                &mut state,
+                &["[UNPLAYED]".into(), "[UNPLAYED]".into()],
+                || Ok((80, rows.get())),
+                || {
+                    let input = inputs.next().unwrap();
+                    if let Event::Resize(_, height) = input {
+                        rows.set(height);
+                    }
+                    Ok(Some(input))
+                },
+                |_, _| {},
+            )
+            .unwrap()
+            .unwrap();
+            assert!(inputs.next().is_none());
+            assert!(!state.editing);
+            assert_eq!(state.query, "AqQ");
+            assert_eq!(selected.title, "Aqq");
+        }
     }
 
     #[test]
