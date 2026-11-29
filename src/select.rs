@@ -249,9 +249,9 @@ pub fn run_with_state(
             }
             Ok(None)
         },
-        |selected, path| {
+        |path| {
             if let Some((preview, audio)) = preview.as_mut().zip(audio.as_ref()) {
-                preview.update(selected, path, |source| crate::preview::play(audio, source));
+                preview.update(path, |source| crate::preview::play(audio, source));
             }
         },
     )
@@ -264,18 +264,14 @@ fn run_loop(
     progress: &[String],
     mut size: impl FnMut() -> std::io::Result<(u16, u16)>,
     mut input: impl FnMut() -> std::io::Result<Option<Event>>,
-    mut preview: impl FnMut(Option<usize>, Option<&Path>),
+    mut preview: impl FnMut(Option<&Path>),
 ) -> Result<Option<ChartEntry>> {
     state.editing = false;
     state.case_folded_cache.clear();
     state.refresh(charts);
     let mut frame = SelectorFrame::default();
     loop {
-        let selected = state.selected();
-        preview(
-            selected,
-            selected.and_then(|i| charts[i].preview.as_deref()),
-        );
+        preview(state.selected().and_then(|i| charts[i].preview.as_deref()));
         let frame_size = size()?;
         frame.draw_if_changed(out, charts, state, progress, frame_size)?;
         let Some(input) = input()? else {
@@ -630,7 +626,7 @@ mod tests {
                     KeyEventKind::Press,
                 ))))
             },
-            |_, _| {},
+            |_| {},
         )
         .unwrap()
     }
@@ -712,7 +708,7 @@ mod tests {
                 rows.set(height);
                 Ok(Some(input))
             },
-            |_, _| {},
+            |_| {},
         )
         .unwrap()
         .unwrap();
@@ -741,7 +737,7 @@ mod tests {
                 &["[UNPLAYED]".into(), "[UNPLAYED]".into()],
                 || Ok((80, rows)),
                 || Ok(Some(input.take().unwrap())),
-                |_, _| {},
+                |_| {},
             )
             .unwrap();
             assert!(selected.is_none());
@@ -804,8 +800,8 @@ mod tests {
                 }
                 Ok(Some(Event::Key(key_event(code, KeyEventKind::Press))))
             },
-            move |selected, path| {
-                preview.update(selected, path, |_| panic!("stale preview played"));
+            move |path| {
+                preview.update(path, |_| panic!("stale preview played"));
             },
         )
         .unwrap();
