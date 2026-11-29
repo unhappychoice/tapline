@@ -1,4 +1,5 @@
 use super::model::Bmson;
+use crate::chart::ScrollEvent;
 use anyhow::{ensure, Result};
 
 pub struct Timeline {
@@ -43,6 +44,25 @@ impl Timeline {
         } else {
             departure + (pulse - u64::from(y)) as f64 * step
         }
+    }
+
+    pub fn scroll_events(&self) -> Vec<ScrollEvent> {
+        self.points
+            .iter()
+            .filter(|&&(_, arrival, departure, _)| departure > arrival)
+            .flat_map(|&(_, arrival, departure, _)| {
+                [
+                    ScrollEvent {
+                        time_ms: arrival,
+                        multiplier: 0.0,
+                    },
+                    ScrollEvent {
+                        time_ms: departure,
+                        multiplier: 1.0,
+                    },
+                ]
+            })
+            .collect()
     }
 
     pub fn trailing_stop_end(&self, last_event_ms: f64) -> Option<f64> {

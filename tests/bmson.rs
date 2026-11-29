@@ -216,6 +216,8 @@ fn stops_follow_notes_and_use_last_bpm_at_same_pulse() {
     assert_eq!(c.notes[1].end_ms, Some(2000.0));
     assert_eq!(c.sample_slices[&1].duration_ms, Some(500.0));
     assert_eq!(c.sample_slices[&2].start_ms, 1000.0);
+    assert_eq!(c.scroll_distance(2000.0, 1500.0), 250.0);
+    assert_eq!(c.scroll_distance(2000.0, 1750.0), 250.0);
 }
 
 #[test]
