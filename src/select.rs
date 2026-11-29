@@ -17,7 +17,7 @@ use std::io::{Stdout, Write};
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const ROW_LEFT: u16 = 2;
 const LIST_TOP: u16 = 5;
@@ -537,10 +537,11 @@ fn draw_frame(
     } else {
         "↑↓ move  / search  l lanes  v clear status  c clear  Enter play  Esc quit"
     };
+    let hint = clip_to_width(hint, usize::from(cols));
     queue!(
         out,
         cursor::MoveTo(
-            cols.saturating_sub(hint.chars().count() as u16) / 2,
+            cols.saturating_sub(hint.width() as u16) / 2,
             rows.saturating_sub(1)
         ),
         SetForegroundColor(Color::DarkGrey),
@@ -1091,6 +1092,34 @@ mod tests {
         assert!(!removed.contains('▀'));
         assert!(render().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn selector_hint_fits_the_bottom_row_at_sixty_columns() {
+        let charts = vec![meta("Alpha")];
+        let mut state = SelectorState::default();
+        state.refresh(&charts);
+        let mut out = Vec::new();
+        draw_frame(
+            &mut out,
+            &charts,
+            &mut state,
+            &["[UNPLAYED]".into()],
+            (60, 12),
+            None,
+        )
+        .unwrap();
+
+        let mut expected = Vec::new();
+        queue!(
+            expected,
+            cursor::MoveTo(0, 11),
+            SetForegroundColor(Color::DarkGrey),
+            Print("↑↓ move  / search  l lanes  v clear status  c clear  Enter p"),
+            ResetColor
+        )
+        .unwrap();
+        assert!(out.windows(expected.len()).any(|window| window == expected));
     }
 
     #[test]
