@@ -71,6 +71,11 @@ impl Screen {
         self.redraw = true;
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_touched_cells(&self) -> bool {
+        !self.touched.is_empty()
+    }
+
     /// Writes the cells that differ from the last presented frame.
     pub fn present(&mut self, out: &mut impl Write) -> io::Result<()> {
         let diff = self.build_diff();
