@@ -47,9 +47,21 @@ From source:
 cargo install --path .
 ```
 
+## Quick start
+
+```sh
+tapline --built-in
+```
+
+After the countdown, press `S`, `D`, `K`, and `L` as notes in the four
+lanes cross the judgment line. Finish the chart to see your score and accuracy,
+then press `R` to retry or any other key to exit.
+
+For build prerequisites and a first-play walkthrough, see
+[Getting started](docs/getting-started.md).
+
 ## Play
 
-For a source installation and first-play walkthrough, see [Getting started](docs/getting-started.md).
 For all options, defaults, and selection priority, see the [CLI reference](docs/cli-reference.md).
 
 ```sh
