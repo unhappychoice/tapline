@@ -40,6 +40,8 @@ cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
+Run `cargo fmt --all` to apply the formatting configured in `rustfmt.toml`.
+
 `RUSTFLAGS=-D warnings` is set in CI, so compiler warnings fail the build
 too. Coverage is measured with `cargo llvm-cov` but isn't required to pass
 locally before opening a pull request.
