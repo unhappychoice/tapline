@@ -173,7 +173,10 @@ impl SelectorState {
     fn apply_key(&mut self, key: KeyCode, charts: &[ChartEntry]) {
         if self.editing {
             match key {
-                KeyCode::Esc | KeyCode::Enter => self.editing = false,
+                KeyCode::Esc | KeyCode::Enter => {
+                    self.editing = false;
+                    return;
+                }
                 KeyCode::Backspace => {
                     self.query.pop();
                 }
@@ -722,6 +725,38 @@ mod tests {
         let (hidden, resized) = after_notice.split_once("T A P L I N E").unwrap();
         assert!(!hidden.contains('▸'));
         assert!(resized.contains("▸ [5K NORMAL Lv3 BPM140]  Beta"));
+    }
+
+    #[test]
+    fn closing_unchanged_search_preserves_selection_and_scroll() {
+        let charts = [meta("Alpha"), meta("Beta"), meta("Gamma")];
+        for close in [KeyCode::Esc, KeyCode::Enter] {
+            let mut state = SelectorState {
+                query: "a".into(),
+                cursor: 2,
+                scroll: 1,
+                ..Default::default()
+            };
+            state.refresh(&charts);
+            let press = |code| key_event(code, KeyEventKind::Press);
+            assert_eq!(
+                state.handle_key(press(KeyCode::Char('/')), &charts),
+                SelectorAction::Redraw
+            );
+            assert!(state.editing);
+            assert_eq!(
+                state.handle_key(press(close), &charts),
+                SelectorAction::Redraw
+            );
+            assert!(!state.editing);
+            assert_eq!(state.query, "a");
+            assert_eq!(state.selected(), Some(2));
+            assert_eq!(state.scroll, 1);
+            assert_eq!(
+                state.handle_key(press(KeyCode::Enter), &charts),
+                SelectorAction::Play(2)
+            );
+        }
     }
 
     #[test]
