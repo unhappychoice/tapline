@@ -514,10 +514,11 @@ fn draw_frame(
     }
 
     if state.indices.is_empty() {
+        let notice = "No matching charts. Edit / search or press c to clear filters.";
         queue!(
             out,
-            cursor::MoveTo(2, LIST_TOP),
-            Print("No matching charts. Edit / search or press c to clear filters.")
+            cursor::MoveTo(ROW_LEFT, LIST_TOP),
+            Print(clip_to_width(notice, row_width))
         )?;
     } else if rows >= MIN_DETAIL_ROWS {
         draw_details(
@@ -1159,6 +1160,30 @@ mod tests {
             SetForegroundColor(Color::DarkGrey),
             Print("↑↓ move  / search  l lanes  v clear status  c clear  Enter p"),
             ResetColor
+        )
+        .unwrap();
+        assert!(out.windows(expected.len()).any(|window| window == expected));
+    }
+
+    #[test]
+    fn empty_results_notice_fits_the_list_row_at_forty_columns() {
+        let mut out = Vec::new();
+        draw_frame(
+            &mut out,
+            &[],
+            &mut SelectorState::default(),
+            &[],
+            (40, 12),
+            None,
+        )
+        .unwrap();
+
+        let mut expected = Vec::new();
+        queue!(
+            expected,
+            cursor::MoveTo(ROW_LEFT, LIST_TOP),
+            Print("No matching charts. Edit / search or p"),
+            cursor::MoveTo(0, 11)
         )
         .unwrap();
         assert!(out.windows(expected.len()).any(|window| window == expected));
