@@ -26,6 +26,8 @@ fn quitting_the_chart_selector_exits_successfully() {
 #[test]
 fn selector_search_by_artist_launches_the_matching_chart() {
     let dir = tempfile::tempdir().unwrap();
+    let results = dir.path().join("results.json");
+    std::fs::write(&results, "broken").unwrap();
     for (file, title, artist) in [
         ("first.bms", "First Chart", "Amber"),
         ("second.bms", "Second Chart", "Violet"),
@@ -65,6 +67,35 @@ fn selector_search_by_artist_launches_the_matching_chart() {
         before_result.contains("Interrupted: not saved"),
         "{output:?}"
     );
+    assert_eq!(std::fs::read_to_string(results).unwrap(), "broken");
+}
+
+#[test]
+fn direct_play_reports_an_interruption_before_a_completed_retry_reports_corrupt_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let chart = dir.path().join("chart.bms");
+    let results = dir.path().join("results.json");
+    std::fs::write(&chart, "#BPM 120\n#00111:01\n").unwrap();
+    std::fs::write(&results, "broken").unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tapline"));
+    command
+        .args(["--countdown-ms", "0", "--file"])
+        .arg(chart)
+        .env("TAPLINE_DATA_DIR", dir.path());
+
+    let prompt: &[u8] = b"R: retry / other: exit";
+    let (status, output) = run_interactive(
+        command,
+        &[(b"quit Esc / Q", b"q"), (prompt, b"r"), (prompt, b" ")],
+    );
+    assert!(status.success(), "{output:?}");
+    let (interrupted, completed) = output.split_once("R: retry / other: exit").unwrap();
+    assert!(interrupted.contains("Interrupted: not saved"), "{output:?}");
+    assert!(
+        completed.contains("Cannot read saved results"),
+        "{output:?}"
+    );
+    assert_eq!(std::fs::read_to_string(results).unwrap(), "broken");
 }
 
 #[test]
