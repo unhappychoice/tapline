@@ -249,9 +249,9 @@ pub fn run_with_state(
             }
             Ok(None)
         },
-        |selected, path| {
+        |path| {
             if let Some((preview, audio)) = preview.as_mut().zip(audio.as_ref()) {
-                preview.update(selected, path, |source| crate::preview::play(audio, source));
+                preview.update(path, |source| crate::preview::play(audio, source));
             }
         },
     )
@@ -264,18 +264,14 @@ fn run_loop(
     progress: &[String],
     mut size: impl FnMut() -> std::io::Result<(u16, u16)>,
     mut input: impl FnMut() -> std::io::Result<Option<Event>>,
-    mut preview: impl FnMut(Option<usize>, Option<&Path>),
+    mut preview: impl FnMut(Option<&Path>),
 ) -> Result<Option<ChartEntry>> {
     state.editing = false;
     state.case_folded_cache.clear();
     state.refresh(charts);
     let mut frame = SelectorFrame::default();
     loop {
-        let selected = state.selected();
-        preview(
-            selected,
-            selected.and_then(|i| charts[i].preview.as_deref()),
-        );
+        preview(state.selected().and_then(|i| charts[i].preview.as_deref()));
         let frame_size = size()?;
         frame.draw_if_changed(out, charts, state, progress, frame_size)?;
         let Some(input) = input()? else {
@@ -283,13 +279,10 @@ fn run_loop(
         };
         match input {
             Event::Resize(..) => frame.invalidate(),
-            Event::Key(key) if list_rows(frame_size.1).is_empty() => {
-                if key.kind == KeyEventKind::Press
-                    && matches!(key.code, KeyCode::Esc | KeyCode::Char('q' | 'Q'))
-                {
-                    return Ok(None);
-                }
-            }
+            Event::Key(key)
+                if list_rows(frame_size.1).is_empty()
+                    && !state.editing
+                    && !matches!(key.code, KeyCode::Esc | KeyCode::Char('q' | 'Q')) => {}
             Event::Key(key) => match state.handle_key(key, charts) {
                 SelectorAction::None => {}
                 SelectorAction::Redraw => frame.invalidate(),
@@ -388,7 +381,11 @@ fn draw_frame(
 
     let list = list_rows(rows);
     if list.is_empty() {
-        let notice = "Resize terminal to show charts. Esc quit";
+        let notice = if state.editing {
+            "Resize terminal to show charts. Esc / Enter finish search"
+        } else {
+            "Resize terminal to show charts. Esc quit"
+        };
         queue!(
             out,
             cursor::MoveTo(0, rows.saturating_sub(1) / 2),
@@ -630,7 +627,7 @@ mod tests {
                     KeyEventKind::Press,
                 ))))
             },
-            |_, _| {},
+            |_| {},
         )
         .unwrap()
     }
@@ -712,7 +709,7 @@ mod tests {
                 rows.set(height);
                 Ok(Some(input))
             },
-            |_, _| {},
+            |_| {},
         )
         .unwrap()
         .unwrap();
@@ -725,6 +722,51 @@ mod tests {
         let (hidden, resized) = after_notice.split_once("T A P L I N E").unwrap();
         assert!(!hidden.contains('▸'));
         assert!(resized.contains("▸ [5K NORMAL Lv3 BPM140]  Beta"));
+    }
+
+    #[test]
+    fn search_editing_controls_work_after_the_list_is_hidden() {
+        use std::cell::Cell;
+
+        let charts = [meta("Aqq"), meta("Beta")];
+        for finish in [KeyCode::Esc, KeyCode::Enter] {
+            let mut state = SelectorState::default();
+            let rows = Cell::new(8);
+            let press = |code| Event::Key(key_event(code, KeyEventKind::Press));
+            let mut inputs = [
+                press(KeyCode::Char('/')),
+                press(KeyCode::Char('A')),
+                Event::Resize(80, 7),
+                press(KeyCode::Char('q')),
+                press(KeyCode::Char('Q')),
+                press(finish),
+                press(KeyCode::Enter),
+                Event::Resize(80, 8),
+                press(KeyCode::Enter),
+            ]
+            .into_iter();
+            let selected = run_loop(
+                &mut Vec::new(),
+                &charts,
+                &mut state,
+                &["[UNPLAYED]".into(), "[UNPLAYED]".into()],
+                || Ok((80, rows.get())),
+                || {
+                    let input = inputs.next().unwrap();
+                    if let Event::Resize(_, height) = input {
+                        rows.set(height);
+                    }
+                    Ok(Some(input))
+                },
+                |_| {},
+            )
+            .unwrap()
+            .unwrap();
+            assert!(inputs.next().is_none());
+            assert!(!state.editing);
+            assert_eq!(state.query, "AqQ");
+            assert_eq!(selected.title, "Aqq");
+        }
     }
 
     #[test]
@@ -741,7 +783,7 @@ mod tests {
                 &["[UNPLAYED]".into(), "[UNPLAYED]".into()],
                 || Ok((80, rows)),
                 || Ok(Some(input.take().unwrap())),
-                |_, _| {},
+                |_| {},
             )
             .unwrap();
             assert!(selected.is_none());
@@ -804,8 +846,8 @@ mod tests {
                 }
                 Ok(Some(Event::Key(key_event(code, KeyEventKind::Press))))
             },
-            move |selected, path| {
-                preview.update(selected, path, |_| panic!("stale preview played"));
+            move |path| {
+                preview.update(path, |_| panic!("stale preview played"));
             },
         )
         .unwrap();

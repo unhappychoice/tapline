@@ -3,7 +3,7 @@ use crate::chart::VolumeTarget;
 use crate::render::{AudioMode, ResultDestination};
 use crate::screen::Screen;
 use crate::{audio, chart, cli::Args, game, render};
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind},
     execute, queue, terminal,
@@ -44,11 +44,22 @@ impl PlayOptions {
     /// disagrees. This keeps the countdown badge and the scheduled audio it
     /// describes in sync for callers that prepare a `ChartAudio` separately
     /// from the `Args` passed to playback.
-    fn from_args_and_audio(args: &Args, audio: &audio::ChartAudio<'_>) -> Self {
-        Self {
+    fn from_args_and_audio(args: &Args, audio: &audio::ChartAudio<'_>) -> Result<Self> {
+        let lead_in_ms = audio.chart().lead_in_ms;
+        ensure!(
+            args.countdown_ms.is_finite() && args.countdown_ms >= 0.0,
+            "Playback countdown must be finite and non-negative"
+        );
+        ensure!(
+            args.countdown_ms == lead_in_ms,
+            "Playback countdown ({} ms) must match the chart lead-in ({} ms)",
+            args.countdown_ms,
+            lead_in_ms
+        );
+        Ok(Self {
             no_audio: audio.muted(),
             ..Self::from_args(args)
-        }
+        })
     }
 }
 
@@ -65,6 +76,7 @@ impl<'a> ChartPlayback<'a> {
         }
     }
 
+    /// Play one attempt. The countdown must match the chart's lead-in.
     pub fn play_attempt(
         &mut self,
         out: &mut Stdout,
@@ -121,6 +133,8 @@ pub fn play_attempt(
 
 /// Play one attempt of the chart bound to the prepared audio.
 ///
+/// The countdown must match the chart's lead-in.
+///
 /// Each attempt gets fresh playback state and reuses any decoded samples.
 /// Passing a separate chart is a compile-time error, even if both charts
 /// use the same sample IDs.
@@ -163,7 +177,7 @@ fn play_with_assets(
     destination: ResultDestination,
     records: Option<&mut crate::results::Store>,
 ) -> Result<ResultAction> {
-    let opts = PlayOptions::from_args_and_audio(args, audio);
+    let opts = PlayOptions::from_args_and_audio(args, audio)?;
     let chart = audio.chart();
     let bank = audio.start_attempt(opts.synth_mode);
     let duration_ms =
@@ -280,13 +294,20 @@ fn run_frame(
     Ok(false)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenderMode {
+    Intro,
+    Gameplay,
+    SizeWarning(u16, u16),
+}
+
 struct LoopState {
     quit: bool,
     pressed_keys: HashSet<char>,
     deferred_releases: Vec<usize>,
     bgm_cursor: usize,
     note_snd_cursor: usize,
-    prev_mode: u8,
+    prev_mode: Option<RenderMode>,
     auto_notes: Vec<(f64, usize, Option<u32>)>,
     screen: Screen,
     intro_artwork: render::IntroArtwork,
@@ -341,7 +362,7 @@ impl LoopState {
             deferred_releases: Vec::new(),
             bgm_cursor: 0,
             note_snd_cursor: 0,
-            prev_mode: 0,
+            prev_mode: None,
             auto_notes,
             screen: Screen::new(),
             intro_artwork: render::IntroArtwork::default(),
@@ -389,20 +410,27 @@ fn draw_frame(
     size @ (cols, rows): (u16, u16),
     now: f64,
 ) -> Result<()> {
+    let mode = if state.paused {
+        RenderMode::SizeWarning(cols, rows)
+    } else if now < opts.countdown_ms {
+        RenderMode::Intro
+    } else {
+        RenderMode::Gameplay
+    };
     state.screen.resize(cols, rows);
-    let mode: u8 = if now < opts.countdown_ms { 1 } else { 2 };
-    if mode != state.prev_mode {
-        if mode == 2 {
+    if state.prev_mode != Some(mode) {
+        if mode != RenderMode::Intro {
             state.intro_artwork = render::IntroArtwork::default();
         }
-        queue!(state.screen, terminal::Clear(terminal::ClearType::All))?;
-        state.prev_mode = mode;
+        match mode {
+            RenderMode::SizeWarning(..) => {
+                render::draw_size_warning(&mut state.screen, game.chart().lane_count)?;
+            }
+            _ => queue!(state.screen, terminal::Clear(terminal::ClearType::All))?,
+        }
+        state.prev_mode = Some(mode);
     }
-    if state.paused {
-        state.intro_artwork = render::IntroArtwork::default();
-        render::draw_size_warning(&mut state.screen, game.chart().lane_count)?;
-        state.prev_mode = 0;
-    } else {
+    if !state.paused {
         draw_mode(state, game, bank, opts, bga, size, now)?;
     }
     Ok(())
@@ -806,9 +834,13 @@ mod tests {
         let mut bga = Presentation::with_cached_images(&mut images, false);
 
         state.update_size(&bank, &mut game, 3000.0, 40, 24);
-        for (size, wall_ms, paused, cursor) in
-            [((28, 24), 3200.0, true, 0), ((29, 24), 3400.0, false, 1)]
-        {
+        for (size, wall_ms, warning_drawn, cursor) in [
+            ((28, 24), 3200.0, true, 0),
+            ((28, 24), 3216.0, false, 0),
+            ((27, 24), 3232.0, true, 0),
+            ((27, 23), 3248.0, true, 0),
+            ((29, 24), 3400.0, false, 1),
+        ] {
             assert!(!run_frame(
                 &mut game,
                 &bank,
@@ -819,12 +851,18 @@ mod tests {
                 wall_ms,
             )
             .unwrap());
+            if state.paused && !warning_drawn {
+                assert!(!state.screen.has_touched_cells());
+            }
             let mut output = Vec::new();
             state.screen.present(&mut output).unwrap();
             let output = String::from_utf8(output).unwrap();
 
-            assert_eq!(output.contains("Paused: need 29x13"), paused);
-            assert_eq!(output.contains('═'), !paused);
+            assert_eq!(output.contains("Paused: need 29x13"), warning_drawn);
+            assert_eq!(output.contains('═'), !state.paused);
+            if state.paused && !warning_drawn {
+                assert!(output.is_empty());
+            }
             assert_eq!(state.clock_ms, 3000.0);
             assert_eq!((state.bgm_cursor, state.note_snd_cursor), (cursor, cursor));
         }
@@ -1296,7 +1334,7 @@ mod tests {
         assert!(!s.quit);
         assert_eq!(s.bgm_cursor, 0);
         assert_eq!(s.note_snd_cursor, 0);
-        assert_eq!(s.prev_mode, 0);
+        assert_eq!(s.prev_mode, None);
         assert!(s.auto_notes.is_empty());
     }
 
@@ -1404,19 +1442,41 @@ mod tests {
         use crate::cli::Args;
         use clap::Parser;
 
-        let chart = base_chart(4, Vec::new());
+        let chart = chart::built_in(120.0, 2000.0);
         for (args_no_audio, audio_no_audio) in
             [(false, false), (false, true), (true, false), (true, true)]
         {
             let mut args = Args::parse_from(["tapline"]);
             args.no_audio = args_no_audio;
             let audio = audio::ChartAudio::load(&chart, audio_no_audio);
-            let opts = PlayOptions::from_args_and_audio(&args, &audio);
+            let opts = PlayOptions::from_args_and_audio(&args, &audio).unwrap();
             assert_eq!(
                 opts.no_audio, audio_no_audio,
                 "no_audio must track the prepared audio, not args.no_audio \
                  (args={args_no_audio}, audio={audio_no_audio})"
             );
+        }
+    }
+
+    #[test]
+    fn prepared_options_preserve_the_cli_countdown_for_each_chart_source() {
+        use crate::cli::{load_chart, ChartChoice};
+        use clap::Parser;
+
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let choices = [
+            ChartChoice::BuiltIn,
+            ChartChoice::File(fixtures.join("sample.bms")),
+            ChartChoice::File(fixtures.join("minimal.bmson")),
+        ];
+        for countdown in ["0", "2000", "500.5"] {
+            let args = Args::parse_from(["tapline", "--countdown-ms", countdown, "--no-audio"]);
+            for choice in &choices {
+                let chart = load_chart(choice, &args).unwrap().unwrap();
+                let audio = audio::ChartAudio::load(&chart, true);
+                let opts = PlayOptions::from_args_and_audio(&args, &audio).unwrap();
+                assert_eq!(opts.countdown_ms, args.countdown_ms);
+            }
         }
     }
 
@@ -1983,12 +2043,13 @@ mod tests {
     }
 
     #[test]
-    fn handle_key_q_uppercase_or_lowercase_both_quit() {
-        for code in [KeyCode::Char('q'), KeyCode::Char('Q')] {
+    fn quit_keys_work_while_paused() {
+        for code in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Char('Q')] {
             let mut g = ready_game();
             let mut s = LoopState::new(Vec::new());
             let bank = SampleBank::silent();
-            let start = Instant::now();
+            let now = s.update_size(&bank, &mut g, 16.0, 1, 1);
+            assert!(s.paused);
             let handled = handle_key(
                 code,
                 KeyEventKind::Press,
@@ -1996,7 +2057,7 @@ mod tests {
                 &bank,
                 &opts(false),
                 &mut s,
-                elapsed_ms(start),
+                now,
             );
             assert!(handled);
             assert!(s.quit);

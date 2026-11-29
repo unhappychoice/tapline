@@ -1,8 +1,8 @@
 mod bga_extensions;
 use crate::assets::AssetIndex;
 use crate::chart::{
-    BgaEvent, BgaLayer, BgmEvent, Chart, ExRankEvent, InvisibleNote, Lane, LnMode, Mine, Note,
-    ScrollEvent, TextEvent, VolumeEvent, VolumeTarget,
+    BgaEvent, BgaLayer, BgmEvent, Chart, ExRankEvent, InvisibleNote, Lane, LnMode, Mine, Modifier,
+    Note, ScrollEvent, TextEvent, VolumeEvent, VolumeTarget,
 };
 use anyhow::{ensure, Context, Result};
 use std::collections::{HashMap, HashSet};
@@ -309,19 +309,7 @@ fn build_chart(
         crate::scroll::coordinates_are_finite(&scroll, duration_ms),
         "BMS scroll rate change overflows to a non-finite position"
     );
-    let last_event_ms = notes
-        .iter()
-        .map(|note| note.end_ms.unwrap_or(note.time_ms))
-        .chain(mines.iter().map(|mine| mine.time_ms))
-        .chain(invisible_notes.iter().map(|note| note.time_ms))
-        .chain(bgm.iter().map(|event| event.time_ms))
-        .chain(bga.iter().map(|event| event.time_ms))
-        .chain(text_events.iter().map(|event| event.time_ms))
-        .fold(f64::NEG_INFINITY, f64::max);
-    let trailing_stop_completion_ms = timeline
-        .has_stop_after(last_event_ms)
-        .then_some(duration_ms);
-    Ok(Chart {
+    let mut chart = Chart {
         title: pass.title,
         subtitle: pass.subtitle,
         artist: pass.artist,
@@ -356,17 +344,32 @@ fn build_chart(
         bmp_paths,
         scroll,
         speed,
+        lead_in_ms,
         duration_ms,
-        trailing_stop_completion_ms,
+        trailing_stop_completion_ms: None,
         lane_count,
         keys: Lane::bindings(&lanes),
         lanes,
+        modifier: Modifier::Off,
         wav_paths,
         wav_fallbacks: HashMap::new(),
         sample_settings: pass.sample_settings,
         sample_slices: HashMap::new(),
         sound_layers: HashMap::new(),
-    })
+    };
+    let last_event_ms = chart
+        .notes
+        .iter()
+        .map(|note| note.end_ms.unwrap_or(note.time_ms))
+        .chain(chart.mines.iter().map(|mine| mine.time_ms))
+        .chain(chart.invisible_notes.iter().map(|note| note.time_ms))
+        .chain(chart.bgm.iter().map(|event| event.time_ms))
+        .chain(chart.last_visual_event_ms())
+        .fold(f64::NEG_INFINITY, f64::max);
+    chart.trailing_stop_completion_ms = timeline
+        .has_stop_after(last_event_ms)
+        .then_some(duration_ms);
+    Ok(chart)
 }
 
 fn collect_chart_sides(
@@ -1661,15 +1664,7 @@ impl LaneSet {
 }
 
 pub(crate) fn random_seed() -> u64 {
-    std::env::var("TAPLINE_RANDOM_SEED")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or_else(|| {
-            use std::hash::{BuildHasher, Hasher};
-            std::collections::hash_map::RandomState::new()
-                .build_hasher()
-                .finish()
-        })
+    crate::random_seed::from_env_or_random("TAPLINE_RANDOM_SEED")
 }
 
 const RNG_OFFSET: u64 = 0x9E3779B97F4A7C15;
