@@ -344,6 +344,7 @@ fn build_chart(
         bmp_paths,
         scroll,
         speed,
+        lead_in_ms,
         duration_ms,
         trailing_stop_completion_ms: None,
         lane_count,
