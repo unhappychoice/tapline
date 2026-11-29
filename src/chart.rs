@@ -258,8 +258,10 @@ impl Chart {
     }
 
     /// Applies a RANDOM/MIRROR key-lane permutation, remapping every note,
-    /// invisible note, and mine to its new lane. Lane roles, bindings, and
-    /// keysounds are unaffected; only which lane each note lands in changes.
+    /// invisible note, and mine to its new lane while keeping lane roles and
+    /// physical key bindings fixed. Note events carry their sample IDs with
+    /// them, so manual judged hits use the remapped visible note's sound and
+    /// empty presses use assignments from remapped visible and invisible events.
     pub fn apply_modifier(&mut self, modifier: Modifier, seed: u64) {
         self.modifier = modifier;
         if modifier == Modifier::Off {
