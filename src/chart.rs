@@ -160,6 +160,11 @@ pub struct Chart {
 
 impl Chart {
     pub fn visual_deadline_ms(&self) -> f64 {
+        self.last_visual_event_ms()
+            .map_or(0.0, |time_ms| (time_ms + 2500.0).max(0.0))
+    }
+
+    pub(crate) fn last_visual_event_ms(&self) -> Option<f64> {
         let visual_effects = self
             .bga_extensions
             .events
@@ -174,8 +179,7 @@ impl Chart {
             .map(|event| event.time_ms)
             .chain(self.text_events.iter().map(|event| event.time_ms))
             .chain(visual_effects.map(|event| event.time_ms))
-            .map(|time_ms| time_ms + 2500.0)
-            .fold(0.0, f64::max)
+            .reduce(f64::max)
     }
 
     pub fn judgment_scale(&self, time_ms: f64) -> f64 {
