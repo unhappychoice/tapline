@@ -56,6 +56,42 @@ fn header_only_file_still_reports_metadata() {
 }
 
 #[test]
+fn plain_wav_replaces_extended_sample_settings_but_keeps_wav_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("song.bms");
+    let replacement = dir.path().join("replacement.wav");
+    let original = dir.path().join("original.wav");
+    std::fs::write(&replacement, []).unwrap();
+    std::fs::write(&original, []).unwrap();
+    std::fs::write(
+        &path,
+        "\
+#EXWAV01 pvf 10000 -2000 22050 original.wav
+#WAVCMD 00 01 72
+#WAVCMD 01 01 50
+#WAVCMD 02 01 200
+#WAV01 replacement.wav
+#EXWAV01 p 10001 original.wav
+#00011:01
+",
+    )
+    .unwrap();
+
+    let chart = bms::load_with_seed(&path, 0.0, 1).unwrap();
+    assert_eq!(chart.notes[0].keysound, Some(1));
+    assert_eq!(chart.wav_paths[&1].as_ref(), replacement.as_path());
+    let settings = &chart.sample_settings[&1];
+    assert_eq!(
+        (settings.pan, settings.attenuation, settings.frequency),
+        (0, 0, None)
+    );
+    assert_eq!(
+        (settings.pitch, settings.volume, settings.length),
+        (Some(72), Some(50), Some(200))
+    );
+}
+
+#[test]
 fn utf8_bom_is_stripped_before_parsing() {
     let mut bytes = vec![0xEF, 0xBB, 0xBF];
     bytes.extend_from_slice(b"#TITLE BOM Test\n#BPM 140\n#00111:0100\n");
