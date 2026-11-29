@@ -309,19 +309,7 @@ fn build_chart(
         crate::scroll::coordinates_are_finite(&scroll, duration_ms),
         "BMS scroll rate change overflows to a non-finite position"
     );
-    let last_event_ms = notes
-        .iter()
-        .map(|note| note.end_ms.unwrap_or(note.time_ms))
-        .chain(mines.iter().map(|mine| mine.time_ms))
-        .chain(invisible_notes.iter().map(|note| note.time_ms))
-        .chain(bgm.iter().map(|event| event.time_ms))
-        .chain(bga.iter().map(|event| event.time_ms))
-        .chain(text_events.iter().map(|event| event.time_ms))
-        .fold(f64::NEG_INFINITY, f64::max);
-    let trailing_stop_completion_ms = timeline
-        .has_stop_after(last_event_ms)
-        .then_some(duration_ms);
-    Ok(Chart {
+    let mut chart = Chart {
         title: pass.title,
         subtitle: pass.subtitle,
         artist: pass.artist,
@@ -357,7 +345,7 @@ fn build_chart(
         scroll,
         speed,
         duration_ms,
-        trailing_stop_completion_ms,
+        trailing_stop_completion_ms: None,
         lane_count,
         keys: Lane::bindings(&lanes),
         lanes,
@@ -367,7 +355,20 @@ fn build_chart(
         sample_settings: pass.sample_settings,
         sample_slices: HashMap::new(),
         sound_layers: HashMap::new(),
-    })
+    };
+    let last_event_ms = chart
+        .notes
+        .iter()
+        .map(|note| note.end_ms.unwrap_or(note.time_ms))
+        .chain(chart.mines.iter().map(|mine| mine.time_ms))
+        .chain(chart.invisible_notes.iter().map(|note| note.time_ms))
+        .chain(chart.bgm.iter().map(|event| event.time_ms))
+        .chain(chart.last_visual_event_ms())
+        .fold(f64::NEG_INFINITY, f64::max);
+    chart.trailing_stop_completion_ms = timeline
+        .has_stop_after(last_event_ms)
+        .then_some(duration_ms);
+    Ok(chart)
 }
 
 fn collect_chart_sides(
