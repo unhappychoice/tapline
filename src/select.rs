@@ -758,7 +758,7 @@ mod tests {
                     }
                     Ok(Some(input))
                 },
-                |_, _| {},
+                |_| {},
             )
             .unwrap()
             .unwrap();
