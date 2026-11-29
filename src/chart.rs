@@ -143,6 +143,8 @@ pub struct Chart {
     pub bga_extensions: crate::bga::Extensions,
     pub text_events: Vec<TextEvent>,
     pub bmp_paths: std::collections::HashMap<u32, PathBuf>,
+    /// Lead-in already included in the chart's timestamps, in milliseconds.
+    pub lead_in_ms: f64,
     pub duration_ms: f64,
     pub trailing_stop_completion_ms: Option<f64>,
     pub lane_count: usize,
@@ -233,6 +235,7 @@ impl Default for Chart {
             bga_extensions: Default::default(),
             text_events: Vec::new(),
             bmp_paths: std::collections::HashMap::new(),
+            lead_in_ms: 0.0,
             duration_ms: 0.0,
             trailing_stop_completion_ms: None,
             lane_count: 4,
@@ -457,6 +460,7 @@ pub fn built_in(bpm: f64, lead_in_ms: f64) -> Chart {
         playlevel: Some(3),
         difficulty: Some(2),
         notes,
+        lead_in_ms,
         duration_ms,
         ..Chart::default()
     }
