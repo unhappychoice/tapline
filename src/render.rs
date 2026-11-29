@@ -1746,6 +1746,49 @@ mod tests {
     }
 
     #[test]
+    fn bmson_stop_freezes_note_row_without_delaying_judgment() {
+        let chart = crate::bmson::load_bytes(
+            std::path::Path::new("stop.bmson"),
+            br#"{
+                "version": "1.0.0",
+                "info": {"title": "Stop", "artist": "Test", "init_bpm": 120, "resolution": 240},
+                "stop_events": [{"y": 240, "duration": 480}],
+                "sound_channels": [
+                    {"name": "test.wav", "notes": [
+                        {"x": 1, "y": 240}, {"x": 2, "y": 360, "c": true}
+                    ]},
+                    {"name": "bgm.wav", "notes": [{"x": 0, "y": 360}]}
+                ]
+            }"#,
+            0.0,
+        )
+        .unwrap();
+        assert!((chart.notes[0].time_ms - 500.0).abs() < 1e-9);
+        let upcoming = chart.notes[1].time_ms;
+        assert!((upcoming - 1750.0).abs() < 1e-9);
+        assert_eq!(chart.bgm[0].time_ms, upcoming);
+        assert!((chart.sample_slices[&0].duration_ms.unwrap() - 1250.0).abs() < 1e-9);
+
+        let layout = PlayLayout::compute(80, 24, chart.lane_count).unwrap();
+        let mut game = Game::new(chart);
+        let row = |now| {
+            let note = game
+                .visible_notes(now, layout.approach_distance)
+                .find(|note| note.lane == 1)
+                .unwrap();
+            let scroll = game.scroll.frame(game.chart(), now);
+            note_screen_y(scroll.distance(note.time_ms), &layout).unwrap()
+        };
+        assert_eq!(row(500.0), row(1000.0));
+        assert_eq!(row(500.0), row(1500.0));
+        assert!(row(1600.0) > row(1500.0));
+
+        assert_eq!(game.hit(0, 500.0), Some(0));
+        assert_eq!(game.hit(1, 1750.0), Some(1));
+        assert_eq!(game.perfect, 2);
+    }
+
+    #[test]
     fn half_scroll_moves_notes_half_as_fast_and_extends_visibility() {
         let mut chart = crate::chart::Chart::default();
         chart.scroll.push(crate::chart::ScrollEvent {
