@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const AUDIO_EXTENSIONS: &[&str] = &["wav", "ogg", "mp3", "flac"];
+// A power of two bounds the hit and visibility tree sizes after rounding.
+const MAX_NOTE_SLOTS: usize = 1 << 18;
 
 #[derive(Debug, Clone)]
 pub struct ChartMeta {
@@ -56,7 +58,7 @@ pub(crate) fn parse_meta(
         headers: pass,
         channels: raw,
         draws_random,
-    } = parse_source(bytes, seed)?;
+    } = parse_source(path, bytes, seed)?;
     build_timeline(&raw, &pass, 0.0)?;
     let acc = collect_lane_occupancy(&raw, &pass, if is_pms(path) { PMS_LANES } else { P1_LANES });
     let p2_acc = if is_pms(path) {
@@ -106,7 +108,7 @@ pub fn load_with_seed(path: &Path, lead_in_ms: f64, seed: u64) -> Result<Chart> 
 pub(crate) fn load_bytes(path: &Path, bytes: &[u8], lead_in_ms: f64, seed: u64) -> Result<Chart> {
     let ParsedSource {
         headers, channels, ..
-    } = parse_source(bytes, seed)?;
+    } = parse_source(path, bytes, seed)?;
     let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
     build_chart(headers, channels, dir, path, lead_in_ms)
 }
@@ -117,7 +119,7 @@ struct ParsedSource {
     draws_random: bool,
 }
 
-fn parse_source(bytes: &[u8], seed: u64) -> Result<ParsedSource> {
+fn parse_source(path: &Path, bytes: &[u8], seed: u64) -> Result<ParsedSource> {
     let (text, draws_random) = resolve_branches(&decode_text(bytes), seed);
     let mut headers = HeaderPass::for_text(&text);
     let mut channels = Vec::new();
@@ -127,11 +129,31 @@ fn parse_source(bytes: &[u8], seed: u64) -> Result<ParsedSource> {
             None => headers.absorb(line)?,
         }
     }
+    check_note_slot_budget(&channels, is_pms(path))?;
     Ok(ParsedSource {
         headers,
         channels,
         draws_random,
     })
+}
+
+fn check_note_slot_budget(channels: &[(u32, String, String)], pms: bool) -> Result<()> {
+    let mut slots = 0;
+    for (_, _, data) in channels.iter().filter(|(_, channel, _)| {
+        if pms {
+            is_side_channel(channel, PMS_LANES)
+        } else {
+            is_side_channel(channel, P1_LANES) || is_side_channel(channel, P2_LANES)
+        }
+    }) {
+        // Empty and duplicate slots also occupy space in decoded rows.
+        slots += data.len() / 2;
+        ensure!(
+            slots <= MAX_NOTE_SLOTS,
+            "BMS chart exceeds the note slot budget of {MAX_NOTE_SLOTS} slots"
+        );
+    }
+    Ok(())
 }
 
 fn is_pms(path: &Path) -> bool {
@@ -1968,6 +1990,50 @@ fn resolve_wavs(assets: &AssetIndex, defs: &HashMap<u32, String>) -> HashMap<u32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_dense_charts_before_decoding_note_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        for (extension, second_channel) in [("bms", "21"), ("pms", "24")] {
+            let path = dir.path().join(format!("dense.{extension}"));
+            let dense = "01".repeat(MAX_NOTE_SLOTS / 2);
+            let source = format!("#BPM 120\n#00111:{dense}\n#001{second_channel}:{dense}01\n");
+            assert!((source.len() as u64) < crate::chart_file::MAX_CHART_BYTES);
+            std::fs::write(&path, source).unwrap();
+
+            DECODED_SLOTS.with(|slots| slots.set(0));
+            MATERIALIZATION_CALLS.with(|calls| calls.set(0));
+            let errors = [
+                read_meta_with_seed(&path, 0).unwrap_err(),
+                load_with_seed(&path, 0.0, 0)
+                    .err()
+                    .expect("dense chart accepted"),
+            ];
+            for error in errors {
+                assert_eq!(
+                    error.to_string(),
+                    format!("BMS chart exceeds the note slot budget of {MAX_NOTE_SLOTS} slots")
+                );
+            }
+            DECODED_SLOTS.with(|slots| assert_eq!(slots.get(), 0));
+            MATERIALIZATION_CALLS.with(|calls| assert_eq!(calls.get(), 0));
+        }
+    }
+
+    #[test]
+    fn note_slot_budget_preserves_deduplication_and_timing_at_the_limit() {
+        let path = Path::new("boundary.bms");
+        let padding = "00".repeat(MAX_NOTE_SLOTS - 6);
+        let source = format!("#BPM 120\n#00111:0001\n#00111:00000203\n#00211:{padding}\n");
+        read_meta_bytes(path, source.as_bytes(), 0).unwrap();
+        let chart = load_bytes(path, source.as_bytes(), 0.0, 0).unwrap();
+        let notes: Vec<_> = chart
+            .notes
+            .iter()
+            .map(|n| (n.time_ms, n.keysound))
+            .collect();
+        assert_eq!(notes, [(3000.0, Some(2)), (3500.0, Some(3))]);
+    }
 
     fn tempdir() -> PathBuf {
         use std::sync::atomic::{AtomicU32, Ordering};
