@@ -26,6 +26,7 @@ impl PartialEq for Frame {
 impl Eq for Frame {}
 
 pub(super) const SEEK_THRESHOLD: u64 = 30;
+const MAX_INPUT_PIXELS: u32 = 10_000_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Start {
@@ -72,7 +73,7 @@ impl Video {
 
     fn with_decoder(path: &Path, decoder: &Path, start: Start) -> Option<(Decoder, Self)> {
         let mut child = Decoder(
-            decoder_command(path, decoder, start)
+            decoder_command(path, decoder, start, MAX_INPUT_PIXELS)
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
                 .stdout(Stdio::piped())
@@ -192,7 +193,7 @@ fn frame_from_pixels(bytes: Vec<u8>) -> Frame {
     Frame(Arc::new(RgbaImage::from_raw(SIZE, SIZE, bytes).unwrap()))
 }
 
-fn decoder_command(path: &Path, decoder: &Path, start: Start) -> Command {
+fn decoder_command(path: &Path, decoder: &Path, start: Start, max_input_pixels: u32) -> Command {
     let mut command = Command::new(decoder);
     let timing = match start {
         Start::Beginning | Start::Frame(_) => {
@@ -219,6 +220,7 @@ fn decoder_command(path: &Path, decoder: &Path, start: Start) -> Command {
             "-v", "error", "-nostdin",
             "-format_whitelist", "mov,matroska,avi,mpeg,mpegvideo,mpegts,m4v",
             "-protocol_whitelist", "file",
+            "-max_pixels", &max_input_pixels.to_string(),
             "-i",
         ])
         .arg(path)
@@ -338,7 +340,11 @@ mod tests {
             .unwrap()
             .success());
 
-        let decode = |start| decoder_command(&path, decoder, start).output().unwrap();
+        let decode = |start| {
+            decoder_command(&path, decoder, start, MAX_INPUT_PIXELS)
+                .output()
+                .unwrap()
+        };
         let continuous = decode(Start::Beginning);
         let seeks = [45, 90, 120, 135].map(|index| (index, decode(Start::Frame(index))));
         std::fs::remove_file(path).unwrap();
@@ -358,6 +364,51 @@ mod tests {
     }
 
     #[test]
+    fn input_pixel_limit_rejects_frames_before_output_at_every_start() {
+        let decoder = Path::new("ffmpeg");
+        if Command::new(decoder).arg("-version").output().is_err() {
+            eprintln!("Skipping video integration test: ffmpeg is not installed");
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pixel-limit.mp4");
+        assert!(Command::new(decoder)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:s=128x128:r=2:d=2",
+                "-c:v",
+                "mpeg4",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+
+        for start in [Start::Beginning, Start::Frame(45), Start::End] {
+            let allowed = decoder_command(&path, decoder, start, MAX_INPUT_PIXELS)
+                .output()
+                .unwrap();
+            assert!(allowed.status.success(), "{start:?}: {:?}", allowed.stderr);
+            assert!(!allowed.stdout.is_empty(), "{start:?}: no frames");
+
+            let output = decoder_command(&path, decoder, start, 8192)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{start:?}: {stderr}");
+            assert!(output.stdout.is_empty(), "{start:?}: emitted a frame");
+            assert!(
+                stderr.contains("max pixel count 8192"),
+                "{start:?}: {stderr}"
+            );
+        }
+    }
+
+    #[test]
     fn disguised_playlist_is_rejected_before_demuxing() {
         let decoder = Path::new("ffmpeg");
         if Command::new(decoder).arg("-version").output().is_err() {
@@ -367,7 +418,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("tapline-playlist-{}.mp4", std::process::id()));
         std::fs::write(&path, "ffconcat version 1.0\n").unwrap();
-        let output = decoder_command(&path, decoder, Start::Beginning).output();
+        let output = decoder_command(&path, decoder, Start::Beginning, MAX_INPUT_PIXELS).output();
         std::fs::remove_file(path).unwrap();
         let output = output.unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
