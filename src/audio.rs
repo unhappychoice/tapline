@@ -2147,4 +2147,4 @@ where
 }
 
 #[cfg(test)]
-mod allocation_tests;
+pub(crate) mod allocation_tests;
