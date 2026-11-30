@@ -190,7 +190,10 @@ impl SelectorState {
     fn apply_key(&mut self, key: KeyCode, charts: &[ChartEntry]) {
         if self.editing {
             match key {
-                KeyCode::Esc | KeyCode::Enter => self.editing = false,
+                KeyCode::Esc | KeyCode::Enter => {
+                    self.editing = false;
+                    return;
+                }
                 KeyCode::Backspace => {
                     self.query.pop();
                 }
@@ -907,6 +910,38 @@ mod tests {
             loads.recv_timeout(TIMEOUT),
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
+    }
+
+    #[test]
+    fn closing_unchanged_search_preserves_selection_and_scroll() {
+        let charts = [meta("Alpha"), meta("Beta")];
+        for finish in [KeyCode::Esc, KeyCode::Enter] {
+            let mut state = SelectorState {
+                query: "a".into(),
+                cursor: 1,
+                scroll: 1,
+                ..Default::default()
+            };
+            state.refresh(&charts);
+            let press = |code| key_event(code, KeyEventKind::Press);
+
+            assert_eq!(
+                state.handle_key(press(KeyCode::Char('/')), &charts),
+                SelectorAction::Redraw
+            );
+            assert!(state.editing);
+            assert_eq!(
+                state.handle_key(press(finish), &charts),
+                SelectorAction::Redraw
+            );
+            assert!(!state.editing);
+            assert_eq!(state.query, "a");
+            assert_eq!(state.scroll, 1);
+            assert_eq!(
+                state.handle_key(press(KeyCode::Enter), &charts),
+                SelectorAction::Play(1)
+            );
+        }
     }
 
     #[test]
