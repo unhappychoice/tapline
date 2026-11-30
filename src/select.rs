@@ -413,7 +413,6 @@ fn draw_frame(
     banner: Option<&RgbaImage>,
 ) -> Result<()> {
     let cursor_i = state.cursor;
-    let scroll = &mut state.scroll;
     queue!(
         out,
         terminal::BeginSynchronizedUpdate,
@@ -457,30 +456,11 @@ fn draw_frame(
         ResetColor
     )?;
 
-    let status = format!(
-        "{} / {} matches | Lanes: {} | Clear: {} | {}Query: {}",
-        state.indices.len(),
-        charts.len(),
-        state
-            .lanes
-            .map(|n| format!("{n}K"))
-            .unwrap_or_else(|| "all".into()),
-        match state.clear_filter {
-            None => "all",
-            Some(true) => "cleared",
-            Some(false) => "uncleared",
-        },
-        if state.editing { "/ editing | " } else { "" },
-        crate::terminal_text::sanitize(&state.query),
-    );
     let row_width = cols.saturating_sub(ROW_LEFT) as usize;
-    queue!(
-        out,
-        cursor::MoveTo(ROW_LEFT, 3),
-        Print(clip_to_width(&status, row_width))
-    )?;
+    draw_filter_status(out, charts.len(), state, row_width)?;
     let list_bottom = list.end;
     let view_rows = list.len();
+    let scroll = &mut state.scroll;
 
     if cursor_i < *scroll {
         *scroll = cursor_i;
@@ -518,6 +498,13 @@ fn draw_frame(
 
     if state.indices.is_empty() {
         let notice = "No matching charts. Edit / search or press c to clear filters.";
+        let notice = if state.editing {
+            "No matches. Enter/Esc, then c clears."
+        } else if notice.width() > row_width {
+            "No matches. Press c to clear filters."
+        } else {
+            notice
+        };
         queue!(
             out,
             cursor::MoveTo(ROW_LEFT, LIST_TOP),
@@ -552,6 +539,48 @@ fn draw_frame(
 
     queue!(out, terminal::EndSynchronizedUpdate)?;
     out.flush()?;
+    Ok(())
+}
+
+fn draw_filter_status(
+    out: &mut impl Write,
+    chart_count: usize,
+    state: &SelectorState,
+    row_width: usize,
+) -> Result<()> {
+    let matches = state.indices.len();
+    let lanes = state
+        .lanes
+        .map_or_else(|| "all".into(), |n| format!("{n}K"));
+    let clear = match state.clear_filter {
+        None => "all",
+        Some(true) => "cleared",
+        Some(false) => "uncleared",
+    };
+    let editing = if state.editing { "/ editing | " } else { "" };
+    let query = crate::terminal_text::sanitize(&state.query);
+    let search = format!("{editing}Query: {query}");
+    let filters = format!("{matches} / {chart_count} matches | Lanes: {lanes} | Clear: {clear}");
+    if filters.width() + 3 + search.width() <= row_width {
+        queue!(
+            out,
+            cursor::MoveTo(ROW_LEFT, 3),
+            Print(format!("{filters} | {search}"))
+        )?;
+        return Ok(());
+    }
+    let filters = if filters.width() > row_width {
+        format!("{matches} / {chart_count} | Lanes: {lanes} | Clear: {clear}")
+    } else {
+        filters
+    };
+    queue!(
+        out,
+        cursor::MoveTo(ROW_LEFT, 3),
+        Print(clip_to_width(&filters, row_width)),
+        cursor::MoveTo(ROW_LEFT, 4),
+        Print(clip_to_width(&search, row_width))
+    )?;
     Ok(())
 }
 
@@ -1043,7 +1072,7 @@ mod tests {
 
     #[test]
     fn status_and_comment_clip_wide_text_at_the_terminal_edge() {
-        let status_prefix = "1 / 1 matches | Lanes: all | Clear: all | Query: ";
+        let status_prefix = "Query: ";
         let query_cells = 78 - status_prefix.len();
         let fitting_query = format!(
             "{}{}",
@@ -1201,27 +1230,54 @@ mod tests {
     }
 
     #[test]
-    fn empty_results_notice_fits_the_list_row_at_forty_columns() {
-        let mut out = Vec::new();
-        draw_frame(
-            &mut out,
-            &[],
-            &mut SelectorState::default(),
-            &[],
-            (40, 12),
-            None,
-        )
-        .unwrap();
+    fn search_and_empty_results_controls_fit_at_forty_columns() {
+        let charts = [meta("Alpha")];
+        let mut state = SelectorState {
+            query: "missing 界".into(),
+            lanes: Some(7),
+            clear_filter: Some(false),
+            ..Default::default()
+        };
+        state.refresh(&charts);
 
-        let mut expected = Vec::new();
-        queue!(
-            expected,
-            cursor::MoveTo(ROW_LEFT, LIST_TOP),
-            Print("No matching charts. Edit / search or p"),
-            cursor::MoveTo(0, 11)
-        )
-        .unwrap();
-        assert!(out.windows(expected.len()).any(|window| window == expected));
+        for (editing, search, notice) in [
+            (
+                false,
+                "Query: missing 界",
+                "No matches. Press c to clear filters.",
+            ),
+            (
+                true,
+                "/ editing | Query: missing 界",
+                "No matches. Enter/Esc, then c clears.",
+            ),
+        ] {
+            state.editing = editing;
+            let mut out = Vec::new();
+            draw_frame(
+                &mut out,
+                &charts,
+                &mut state,
+                &["[UNPLAYED]".into()],
+                (40, 12),
+                None,
+            )
+            .unwrap();
+
+            let mut expected = Vec::new();
+            queue!(
+                expected,
+                cursor::MoveTo(ROW_LEFT, 3),
+                Print("0 / 1 | Lanes: 7K | Clear: uncleared"),
+                cursor::MoveTo(ROW_LEFT, 4),
+                Print(search),
+                cursor::MoveTo(ROW_LEFT, LIST_TOP),
+                Print(notice),
+                cursor::MoveTo(0, 11)
+            )
+            .unwrap();
+            assert!(out.windows(expected.len()).any(|window| window == expected));
+        }
     }
 
     #[test]
