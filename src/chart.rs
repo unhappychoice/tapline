@@ -257,9 +257,8 @@ impl Chart {
         crate::scroll::distance(self, time_ms, now_ms)
     }
 
-    /// Applies a RANDOM/MIRROR key-lane permutation, remapping every note,
-    /// invisible note, and mine to its new lane. Lane roles, bindings, and
-    /// keysounds are unaffected; only which lane each note lands in changes.
+    /// Applies a RANDOM/MIRROR key-lane permutation to notes, invisible notes,
+    /// mines, and resolved BGA switch triggers.
     pub fn apply_modifier(&mut self, modifier: Modifier, seed: u64) {
         self.modifier = modifier;
         if modifier == Modifier::Off {
@@ -272,6 +271,11 @@ impl Chart {
             .iter_mut()
             .for_each(|note| remap(&mut note.lane));
         self.mines.iter_mut().for_each(|mine| remap(&mut mine.lane));
+        self.bga_extensions
+            .switches
+            .values_mut()
+            .filter_map(|switch| switch.lane.as_mut())
+            .for_each(remap);
     }
 }
 
