@@ -257,8 +257,8 @@ impl Chart {
         crate::scroll::distance(self, time_ms, now_ms)
     }
 
-    /// Applies a RANDOM/MIRROR key-lane permutation, remapping every note,
-    /// invisible note, and mine to its new lane while keeping lane roles and
+    /// Applies a RANDOM/MIRROR key-lane permutation to notes, invisible notes,
+    /// mines, and resolved BGA switch triggers while keeping lane roles and
     /// physical key bindings fixed. Note events carry their sample IDs with
     /// them, so manual judged hits use the remapped visible note's sound and
     /// empty presses use assignments from remapped visible and invisible events.
@@ -274,6 +274,11 @@ impl Chart {
             .iter_mut()
             .for_each(|note| remap(&mut note.lane));
         self.mines.iter_mut().for_each(|mine| remap(&mut mine.lane));
+        self.bga_extensions
+            .switches
+            .values_mut()
+            .filter_map(|switch| switch.lane.as_mut())
+            .for_each(remap);
     }
 }
 
