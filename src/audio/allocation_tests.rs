@@ -42,6 +42,12 @@ fn record_allocation(size: usize) {
     });
 }
 
+pub(crate) fn count_allocations(run: impl FnOnce()) -> usize {
+    ALLOCATIONS.with(|count| count.set(Some(0)));
+    run();
+    ALLOCATIONS.with(|count| count.replace(None).unwrap())
+}
+
 #[test]
 fn gain_settings_and_playback_do_not_allocate_pcm() {
     [1, 2, 3, 6].into_iter().for_each(|channels| {

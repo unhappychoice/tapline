@@ -3201,6 +3201,47 @@ mod tests {
     }
 
     #[test]
+    fn bga_switch_triggers_follow_modified_lanes() {
+        let path = tempdir().join("switch.bms");
+        for channel in ["11", "16", "17"] {
+            std::fs::write(
+                &path,
+                format!(
+                    "#BPM 120\n#00111:01\n#00216:01\n#SWBGA01 100:0:{channel}:1:255,0,0,0 01\n#000A5:01\n"
+                ),
+            )
+            .unwrap();
+            let original = load(&path, 0.0).unwrap();
+            for modifier in [Modifier::Mirror, Modifier::Random] {
+                let mut chart = original.clone();
+                chart.apply_modifier(modifier, 0);
+                let expected = match channel {
+                    "11" => {
+                        assert_ne!(chart.notes[0].lane, original.notes[0].lane);
+                        Some(chart.notes[0].lane)
+                    }
+                    "16" => {
+                        assert_eq!(chart.notes[1].lane, original.notes[1].lane);
+                        Some(chart.notes[1].lane)
+                    }
+                    _ => None,
+                };
+                assert_eq!(chart.bga_extensions.switches[&1].lane, expected);
+                for lane in 0..chart.lane_count {
+                    let mut playback = crate::bga::SwitchPlayback::new(&chart.bga_extensions);
+                    playback.press(&chart, lane, 0.0);
+                    assert_eq!(
+                        playback.active,
+                        expected
+                            .filter(|&target| target == lane)
+                            .map(|target| (1, target, 0.0))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn double_play_merges_both_sides_and_matches_metadata() {
         let dir = tempdir();
         let path = dir.join("song.bms");
