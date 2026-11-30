@@ -43,10 +43,14 @@ Chain hits for combo, chase accuracy, panic-quit with Esc.
 
 ## Install
 
-From source:
+Build from source with Git and a stable Rust toolchain with Cargo. On Ubuntu
+or Debian, install `libasound2-dev` before building. See
+[Getting started](docs/getting-started.md) for the prerequisite commands.
 
 ```sh
-cargo install --path .
+git clone https://github.com/unhappychoice/tapline.git
+cd tapline
+cargo install --locked --path .
 ```
 
 ## Quick start
