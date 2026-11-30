@@ -259,17 +259,21 @@ fn update_cached_restores_the_previous_record_when_the_save_fails() {
 }
 
 #[test]
-fn update_cached_skips_locking_and_saving_an_interrupted_attempt() {
+fn interrupted_updates_skip_storage_and_return_no_previous_record() {
     let dir = directory();
     let path = dir.join("results.json");
     let id = Identity::built_in(120.0);
     let mut store = Store::default();
-    let mut interrupted = game(100, 2, 2, 1);
+    store.record(&id, &game(100, 2, 2, 1), false);
+    let mut interrupted = game(200, 3, 3, 1);
     interrupted.completed = false;
+    fs::write(&path, "broken").unwrap();
+    assert!(update(&path, &id, &interrupted, false).unwrap().is_none());
     assert!(update_cached(&mut store, &path, &id, &interrupted, false)
         .unwrap()
         .is_none());
-    assert!(!path.exists());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "broken");
+    assert_eq!(store.get(&id).unwrap().best.score, 100);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
