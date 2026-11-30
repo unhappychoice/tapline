@@ -93,24 +93,23 @@ pub enum UpdateError {
     Write(Option<Record>),
 }
 
+/// Saves a completed attempt and returns its previous record, if any.
+/// Interrupted attempts return `Ok(None)` without accessing storage.
 pub fn update(
     path: &Path,
     identity: &Identity,
     game: &Game,
     auto_keysound: bool,
 ) -> Result<Option<Record>, UpdateError> {
-    let _lock = game
-        .completed
-        .then(|| lock_results(path))
-        .transpose()
-        .map_err(|_| UpdateError::Lock)?;
+    if !game.completed {
+        return Ok(None);
+    }
+    let _lock = lock_results(path).map_err(|_| UpdateError::Lock)?;
     let mut store = Store::load(path).map_err(|_| UpdateError::Read)?;
     let previous = store.get(identity).cloned();
-    if game.completed {
-        store.record(identity, game, auto_keysound);
-        if store.save(path).is_err() {
-            return Err(UpdateError::Write(previous));
-        }
+    store.record(identity, game, auto_keysound);
+    if store.save(path).is_err() {
+        return Err(UpdateError::Write(previous));
     }
     Ok(previous)
 }
@@ -128,7 +127,7 @@ pub fn update_cached(
     auto_keysound: bool,
 ) -> Result<Option<Record>, UpdateError> {
     if !game.completed {
-        return Ok(store.get(identity).cloned());
+        return Ok(None);
     }
     let _lock = lock_results(path).map_err(|_| UpdateError::Lock)?;
     store.refresh(path).map_err(|_| UpdateError::Read)?;
