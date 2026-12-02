@@ -3,7 +3,7 @@ use crate::chart::VolumeTarget;
 use crate::render::{AudioMode, ResultDestination};
 use crate::screen::Screen;
 use crate::{audio, chart, cli::Args, game, render};
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind},
     execute, queue, terminal,
@@ -44,11 +44,22 @@ impl PlayOptions {
     /// disagrees. This keeps the countdown badge and the scheduled audio it
     /// describes in sync for callers that prepare a `ChartAudio` separately
     /// from the `Args` passed to playback.
-    fn from_args_and_audio(args: &Args, audio: &audio::ChartAudio<'_>) -> Self {
-        Self {
+    fn from_args_and_audio(args: &Args, audio: &audio::ChartAudio<'_>) -> Result<Self> {
+        let lead_in_ms = audio.chart().lead_in_ms;
+        ensure!(
+            args.countdown_ms.is_finite() && args.countdown_ms >= 0.0,
+            "Playback countdown must be finite and non-negative"
+        );
+        ensure!(
+            args.countdown_ms == lead_in_ms,
+            "Playback countdown ({} ms) must match the chart lead-in ({} ms)",
+            args.countdown_ms,
+            lead_in_ms
+        );
+        Ok(Self {
             no_audio: audio.muted(),
             ..Self::from_args(args)
-        }
+        })
     }
 }
 
@@ -65,6 +76,7 @@ impl<'a> ChartPlayback<'a> {
         }
     }
 
+    /// Play one attempt. The countdown must match the chart's lead-in.
     pub fn play_attempt(
         &mut self,
         out: &mut Stdout,
@@ -121,6 +133,8 @@ pub fn play_attempt(
 
 /// Play one attempt of the chart bound to the prepared audio.
 ///
+/// The countdown must match the chart's lead-in.
+///
 /// Each attempt gets fresh playback state and reuses any decoded samples.
 /// Passing a separate chart is a compile-time error, even if both charts
 /// use the same sample IDs.
@@ -163,7 +177,7 @@ fn play_with_assets(
     destination: ResultDestination,
     records: Option<&mut crate::results::Store>,
 ) -> Result<ResultAction> {
-    let opts = PlayOptions::from_args_and_audio(args, audio);
+    let opts = PlayOptions::from_args_and_audio(args, audio)?;
     let chart = audio.chart();
     let bank = audio.start_attempt(opts.synth_mode);
     let duration_ms =
@@ -185,6 +199,9 @@ fn save_result(
     auto_ks: bool,
     records: Option<&mut crate::results::Store>,
 ) -> String {
+    if !game.completed {
+        return render::format_progress(game, None);
+    }
     let Some(identity) = identity else {
         return "No chart ID for saving".into();
     };
@@ -1428,19 +1445,41 @@ mod tests {
         use crate::cli::Args;
         use clap::Parser;
 
-        let chart = base_chart(4, Vec::new());
+        let chart = chart::built_in(120.0, 2000.0);
         for (args_no_audio, audio_no_audio) in
             [(false, false), (false, true), (true, false), (true, true)]
         {
             let mut args = Args::parse_from(["tapline"]);
             args.no_audio = args_no_audio;
             let audio = audio::ChartAudio::load(&chart, audio_no_audio);
-            let opts = PlayOptions::from_args_and_audio(&args, &audio);
+            let opts = PlayOptions::from_args_and_audio(&args, &audio).unwrap();
             assert_eq!(
                 opts.no_audio, audio_no_audio,
                 "no_audio must track the prepared audio, not args.no_audio \
                  (args={args_no_audio}, audio={audio_no_audio})"
             );
+        }
+    }
+
+    #[test]
+    fn prepared_options_preserve_the_cli_countdown_for_each_chart_source() {
+        use crate::cli::{load_chart, ChartChoice};
+        use clap::Parser;
+
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let choices = [
+            ChartChoice::BuiltIn,
+            ChartChoice::File(fixtures.join("sample.bms")),
+            ChartChoice::File(fixtures.join("minimal.bmson")),
+        ];
+        for countdown in ["0", "2000", "500.5"] {
+            let args = Args::parse_from(["tapline", "--countdown-ms", countdown, "--no-audio"]);
+            for choice in &choices {
+                let chart = load_chart(choice, &args).unwrap().unwrap();
+                let audio = audio::ChartAudio::load(&chart, true);
+                let opts = PlayOptions::from_args_and_audio(&args, &audio).unwrap();
+                assert_eq!(opts.countdown_ms, args.countdown_ms);
+            }
         }
     }
 
@@ -2229,6 +2268,15 @@ mod result_tests {
     use super::*;
 
     #[test]
+    fn interrupted_attempt_reports_feedback_even_without_a_chart_identity() {
+        let game = game::Game::new(chart::built_in(120.0, 0.0));
+        assert_eq!(
+            save_result(None, &game, false, None),
+            "Interrupted: not saved"
+        );
+    }
+
+    #[test]
     fn result_redraws_at_each_size_until_a_key_press() {
         use crossterm::event::{KeyEvent, KeyModifiers};
 
@@ -2361,8 +2409,6 @@ mod result_tests {
         let path = dir.join("results.json");
         let id = crate::results::Identity::built_in(120.0);
         let mut game = game::Game::new(chart::built_in(120.0, 0.0));
-        assert!(persist_result(&path, &id, &game, false, None).contains("Interrupted"));
-        assert!(!path.exists());
         game.completed = true;
         std::fs::write(&path, "corrupt").unwrap();
         assert!(persist_result(&path, &id, &game, false, None).contains("Cannot read"));

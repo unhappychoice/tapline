@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const AUDIO_EXTENSIONS: &[&str] = &["wav", "ogg", "mp3", "flac"];
+// A power of two bounds the hit and visibility tree sizes after rounding.
+const MAX_NOTE_SLOTS: usize = 1 << 18;
 
 #[derive(Debug, Clone)]
 pub struct ChartMeta {
@@ -56,7 +58,7 @@ pub(crate) fn parse_meta(
         headers: pass,
         channels: raw,
         draws_random,
-    } = parse_source(bytes, seed)?;
+    } = parse_source(path, bytes, seed)?;
     build_timeline(&raw, &pass, 0.0)?;
     let acc = collect_lane_occupancy(&raw, &pass, if is_pms(path) { PMS_LANES } else { P1_LANES });
     let p2_acc = if is_pms(path) {
@@ -106,7 +108,7 @@ pub fn load_with_seed(path: &Path, lead_in_ms: f64, seed: u64) -> Result<Chart> 
 pub(crate) fn load_bytes(path: &Path, bytes: &[u8], lead_in_ms: f64, seed: u64) -> Result<Chart> {
     let ParsedSource {
         headers, channels, ..
-    } = parse_source(bytes, seed)?;
+    } = parse_source(path, bytes, seed)?;
     let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
     build_chart(headers, channels, dir, path, lead_in_ms)
 }
@@ -117,7 +119,7 @@ struct ParsedSource {
     draws_random: bool,
 }
 
-fn parse_source(bytes: &[u8], seed: u64) -> Result<ParsedSource> {
+fn parse_source(path: &Path, bytes: &[u8], seed: u64) -> Result<ParsedSource> {
     let (text, draws_random) = resolve_branches(&decode_text(bytes), seed);
     let mut headers = HeaderPass::for_text(&text);
     let mut channels = Vec::new();
@@ -127,11 +129,31 @@ fn parse_source(bytes: &[u8], seed: u64) -> Result<ParsedSource> {
             None => headers.absorb(line)?,
         }
     }
+    check_note_slot_budget(&channels, is_pms(path))?;
     Ok(ParsedSource {
         headers,
         channels,
         draws_random,
     })
+}
+
+fn check_note_slot_budget(channels: &[(u32, String, String)], pms: bool) -> Result<()> {
+    let mut slots = 0;
+    for (_, _, data) in channels.iter().filter(|(_, channel, _)| {
+        if pms {
+            is_side_channel(channel, PMS_LANES)
+        } else {
+            is_side_channel(channel, P1_LANES) || is_side_channel(channel, P2_LANES)
+        }
+    }) {
+        // Empty and duplicate slots also occupy space in decoded rows.
+        slots += data.len() / 2;
+        ensure!(
+            slots <= MAX_NOTE_SLOTS,
+            "BMS chart exceeds the note slot budget of {MAX_NOTE_SLOTS} slots"
+        );
+    }
+    Ok(())
 }
 
 fn is_pms(path: &Path) -> bool {
@@ -309,19 +331,7 @@ fn build_chart(
         crate::scroll::coordinates_are_finite(&scroll, duration_ms),
         "BMS scroll rate change overflows to a non-finite position"
     );
-    let last_event_ms = notes
-        .iter()
-        .map(|note| note.end_ms.unwrap_or(note.time_ms))
-        .chain(mines.iter().map(|mine| mine.time_ms))
-        .chain(invisible_notes.iter().map(|note| note.time_ms))
-        .chain(bgm.iter().map(|event| event.time_ms))
-        .chain(bga.iter().map(|event| event.time_ms))
-        .chain(text_events.iter().map(|event| event.time_ms))
-        .fold(f64::NEG_INFINITY, f64::max);
-    let trailing_stop_completion_ms = timeline
-        .has_stop_after(last_event_ms)
-        .then_some(duration_ms);
-    Ok(Chart {
+    let mut chart = Chart {
         title: pass.title,
         subtitle: pass.subtitle,
         artist: pass.artist,
@@ -356,8 +366,9 @@ fn build_chart(
         bmp_paths,
         scroll,
         speed,
+        lead_in_ms,
         duration_ms,
-        trailing_stop_completion_ms,
+        trailing_stop_completion_ms: None,
         lane_count,
         keys: Lane::bindings(&lanes),
         lanes,
@@ -367,7 +378,20 @@ fn build_chart(
         sample_settings: pass.sample_settings,
         sample_slices: HashMap::new(),
         sound_layers: HashMap::new(),
-    })
+    };
+    let last_event_ms = chart
+        .notes
+        .iter()
+        .map(|note| note.end_ms.unwrap_or(note.time_ms))
+        .chain(chart.mines.iter().map(|mine| mine.time_ms))
+        .chain(chart.invisible_notes.iter().map(|note| note.time_ms))
+        .chain(chart.bgm.iter().map(|event| event.time_ms))
+        .chain(chart.last_visual_event_ms())
+        .fold(f64::NEG_INFINITY, f64::max);
+    chart.trailing_stop_completion_ms = timeline
+        .has_stop_after(last_event_ms)
+        .then_some(duration_ms);
+    Ok(chart)
 }
 
 fn collect_chart_sides(
@@ -1967,6 +1991,50 @@ fn resolve_wavs(assets: &AssetIndex, defs: &HashMap<u32, String>) -> HashMap<u32
 mod tests {
     use super::*;
 
+    #[test]
+    fn rejects_dense_charts_before_decoding_note_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        for (extension, second_channel) in [("bms", "21"), ("pms", "24")] {
+            let path = dir.path().join(format!("dense.{extension}"));
+            let dense = "01".repeat(MAX_NOTE_SLOTS / 2);
+            let source = format!("#BPM 120\n#00111:{dense}\n#001{second_channel}:{dense}01\n");
+            assert!((source.len() as u64) < crate::chart_file::MAX_CHART_BYTES);
+            std::fs::write(&path, source).unwrap();
+
+            DECODED_SLOTS.with(|slots| slots.set(0));
+            MATERIALIZATION_CALLS.with(|calls| calls.set(0));
+            let errors = [
+                read_meta_with_seed(&path, 0).unwrap_err(),
+                load_with_seed(&path, 0.0, 0)
+                    .err()
+                    .expect("dense chart accepted"),
+            ];
+            for error in errors {
+                assert_eq!(
+                    error.to_string(),
+                    format!("BMS chart exceeds the note slot budget of {MAX_NOTE_SLOTS} slots")
+                );
+            }
+            DECODED_SLOTS.with(|slots| assert_eq!(slots.get(), 0));
+            MATERIALIZATION_CALLS.with(|calls| assert_eq!(calls.get(), 0));
+        }
+    }
+
+    #[test]
+    fn note_slot_budget_preserves_deduplication_and_timing_at_the_limit() {
+        let path = Path::new("boundary.bms");
+        let padding = "00".repeat(MAX_NOTE_SLOTS - 6);
+        let source = format!("#BPM 120\n#00111:0001\n#00111:00000203\n#00211:{padding}\n");
+        read_meta_bytes(path, source.as_bytes(), 0).unwrap();
+        let chart = load_bytes(path, source.as_bytes(), 0.0, 0).unwrap();
+        let notes: Vec<_> = chart
+            .notes
+            .iter()
+            .map(|n| (n.time_ms, n.keysound))
+            .collect();
+        assert_eq!(notes, [(3000.0, Some(2)), (3500.0, Some(3))]);
+    }
+
     fn tempdir() -> PathBuf {
         use std::sync::atomic::{AtomicU32, Ordering};
         static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -3126,6 +3194,47 @@ mod tests {
                     assert_eq!(
                         playback.active.map(|(_, lane, _)| lane),
                         expected.filter(|expected| *expected == lane)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bga_switch_triggers_follow_modified_lanes() {
+        let path = tempdir().join("switch.bms");
+        for channel in ["11", "16", "17"] {
+            std::fs::write(
+                &path,
+                format!(
+                    "#BPM 120\n#00111:01\n#00216:01\n#SWBGA01 100:0:{channel}:1:255,0,0,0 01\n#000A5:01\n"
+                ),
+            )
+            .unwrap();
+            let original = load(&path, 0.0).unwrap();
+            for modifier in [Modifier::Mirror, Modifier::Random] {
+                let mut chart = original.clone();
+                chart.apply_modifier(modifier, 0);
+                let expected = match channel {
+                    "11" => {
+                        assert_ne!(chart.notes[0].lane, original.notes[0].lane);
+                        Some(chart.notes[0].lane)
+                    }
+                    "16" => {
+                        assert_eq!(chart.notes[1].lane, original.notes[1].lane);
+                        Some(chart.notes[1].lane)
+                    }
+                    _ => None,
+                };
+                assert_eq!(chart.bga_extensions.switches[&1].lane, expected);
+                for lane in 0..chart.lane_count {
+                    let mut playback = crate::bga::SwitchPlayback::new(&chart.bga_extensions);
+                    playback.press(&chart, lane, 0.0);
+                    assert_eq!(
+                        playback.active,
+                        expected
+                            .filter(|&target| target == lane)
+                            .map(|target| (1, target, 0.0))
                     );
                 }
             }

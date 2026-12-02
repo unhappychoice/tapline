@@ -469,12 +469,15 @@ fn draw_song_text(
     Ok(())
 }
 
-fn format_gauge(game: &Game) -> String {
-    format_gauge_status(game, game.gauge.is_clear(), true)
+fn format_gauge(game: &Game, cols: u16) -> String {
+    format_gauge_to_width(game, game.gauge.is_clear(), cols)
 }
 
 fn format_result_gauge(game: &Game, cols: u16) -> String {
-    let clear = game.completed && game.gauge.is_clear();
+    format_gauge_to_width(game, game.completed && game.gauge.is_clear(), cols)
+}
+
+fn format_gauge_to_width(game: &Game, clear: bool, cols: u16) -> String {
     let full = format_gauge_status(game, clear, true);
     if full.len() <= usize::from(cols) {
         full
@@ -552,7 +555,7 @@ fn draw_gameplay_stats(
     }
 
     draw_judgment_counters(out, game, cols)?;
-    let gauge = format_gauge(game);
+    let gauge = format_gauge(game, cols);
     queue!(
         out,
         cursor::MoveTo(cols.saturating_sub(gauge.len() as u16) / 2, 4),
@@ -1743,6 +1746,49 @@ mod tests {
     }
 
     #[test]
+    fn bmson_stop_freezes_note_row_without_delaying_judgment() {
+        let chart = crate::bmson::load_bytes(
+            std::path::Path::new("stop.bmson"),
+            br#"{
+                "version": "1.0.0",
+                "info": {"title": "Stop", "artist": "Test", "init_bpm": 120, "resolution": 240},
+                "stop_events": [{"y": 240, "duration": 480}],
+                "sound_channels": [
+                    {"name": "test.wav", "notes": [
+                        {"x": 1, "y": 240}, {"x": 2, "y": 360, "c": true}
+                    ]},
+                    {"name": "bgm.wav", "notes": [{"x": 0, "y": 360}]}
+                ]
+            }"#,
+            0.0,
+        )
+        .unwrap();
+        assert!((chart.notes[0].time_ms - 500.0).abs() < 1e-9);
+        let upcoming = chart.notes[1].time_ms;
+        assert!((upcoming - 1750.0).abs() < 1e-9);
+        assert_eq!(chart.bgm[0].time_ms, upcoming);
+        assert!((chart.sample_slices[&0].duration_ms.unwrap() - 1250.0).abs() < 1e-9);
+
+        let layout = PlayLayout::compute(80, 24, chart.lane_count).unwrap();
+        let mut game = Game::new(chart);
+        let row = |now| {
+            let note = game
+                .visible_notes(now, layout.approach_distance)
+                .find(|note| note.lane == 1)
+                .unwrap();
+            let scroll = game.scroll.frame(game.chart(), now);
+            note_screen_y(scroll.distance(note.time_ms), &layout).unwrap()
+        };
+        assert_eq!(row(500.0), row(1000.0));
+        assert_eq!(row(500.0), row(1500.0));
+        assert!(row(1600.0) > row(1500.0));
+
+        assert_eq!(game.hit(0, 500.0), Some(0));
+        assert_eq!(game.hit(1, 1750.0), Some(1));
+        assert_eq!(game.perfect, 2);
+    }
+
+    #[test]
     fn half_scroll_moves_notes_half_as_fast_and_extends_visibility() {
         let mut chart = crate::chart::Chart::default();
         chart.scroll.push(crate::chart::ScrollEvent {
@@ -1803,14 +1849,34 @@ mod tests {
         chart.total = Some(60.0);
         let mut game = Game::new(chart);
         assert_eq!(
-            format_gauge(&game),
+            format_gauge(&game, 44),
             "NORMAL [====----------------]  20.0%  FAILED"
         );
         game.hit(0, 1000.0);
         assert_eq!(
-            format_gauge(&game),
+            format_gauge(&game, 44),
             "NORMAL [================----]  80.0%  CLEAR "
         );
+    }
+
+    #[test]
+    fn gameplay_gauge_fits_the_minimum_four_lane_terminal() {
+        let mut chart = base_chart(4);
+        chart.total = Some(60.0);
+        let mut game = Game::new(chart);
+        let bank = image_bank(&[]);
+        let render = |game: &Game, now_ms| {
+            let mut screen = crate::screen::Screen::new();
+            screen.resize(29, 13);
+            draw_gameplay_stats(&mut screen, game, &bank, 29, now_ms).unwrap();
+            let mut out = Vec::new();
+            screen.present(&mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+
+        assert!(render(&game, 0.0).contains("NORMAL  20.0%  FAILED"));
+        game.hit(0, 1000.0);
+        assert!(render(&game, 1000.0).contains("NORMAL  80.0%  CLEAR"));
     }
 
     #[test]
@@ -1830,7 +1896,7 @@ mod tests {
         chart.total = Some(59.99);
         let mut game = Game::new(chart);
         game.hit(0, 1000.0);
-        assert!(format_gauge(&game).contains("79.9%  FAILED"));
+        assert!(format_gauge(&game, 80).contains("79.9%  FAILED"));
     }
 
     #[test]

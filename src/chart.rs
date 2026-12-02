@@ -143,6 +143,8 @@ pub struct Chart {
     pub bga_extensions: crate::bga::Extensions,
     pub text_events: Vec<TextEvent>,
     pub bmp_paths: std::collections::HashMap<u32, PathBuf>,
+    /// Lead-in already included in the chart's timestamps, in milliseconds.
+    pub lead_in_ms: f64,
     pub duration_ms: f64,
     pub trailing_stop_completion_ms: Option<f64>,
     pub lane_count: usize,
@@ -160,6 +162,11 @@ pub struct Chart {
 
 impl Chart {
     pub fn visual_deadline_ms(&self) -> f64 {
+        self.last_visual_event_ms()
+            .map_or(0.0, |time_ms| (time_ms + 2500.0).max(0.0))
+    }
+
+    pub(crate) fn last_visual_event_ms(&self) -> Option<f64> {
         let visual_effects = self
             .bga_extensions
             .events
@@ -174,8 +181,7 @@ impl Chart {
             .map(|event| event.time_ms)
             .chain(self.text_events.iter().map(|event| event.time_ms))
             .chain(visual_effects.map(|event| event.time_ms))
-            .map(|time_ms| time_ms + 2500.0)
-            .fold(0.0, f64::max)
+            .reduce(f64::max)
     }
 
     pub fn judgment_scale(&self, time_ms: f64) -> f64 {
@@ -229,6 +235,7 @@ impl Default for Chart {
             bga_extensions: Default::default(),
             text_events: Vec::new(),
             bmp_paths: std::collections::HashMap::new(),
+            lead_in_ms: 0.0,
             duration_ms: 0.0,
             trailing_stop_completion_ms: None,
             lane_count: 4,
@@ -250,9 +257,8 @@ impl Chart {
         crate::scroll::distance(self, time_ms, now_ms)
     }
 
-    /// Applies a RANDOM/MIRROR key-lane permutation, remapping every note,
-    /// invisible note, and mine to its new lane. Lane roles, bindings, and
-    /// keysounds are unaffected; only which lane each note lands in changes.
+    /// Applies a RANDOM/MIRROR key-lane permutation to notes, invisible notes,
+    /// mines, and resolved BGA switch triggers.
     pub fn apply_modifier(&mut self, modifier: Modifier, seed: u64) {
         self.modifier = modifier;
         if modifier == Modifier::Off {
@@ -265,6 +271,11 @@ impl Chart {
             .iter_mut()
             .for_each(|note| remap(&mut note.lane));
         self.mines.iter_mut().for_each(|mine| remap(&mut mine.lane));
+        self.bga_extensions
+            .switches
+            .values_mut()
+            .filter_map(|switch| switch.lane.as_mut())
+            .for_each(remap);
     }
 }
 
@@ -453,6 +464,7 @@ pub fn built_in(bpm: f64, lead_in_ms: f64) -> Chart {
         playlevel: Some(3),
         difficulty: Some(2),
         notes,
+        lead_in_ms,
         duration_ms,
         ..Chart::default()
     }

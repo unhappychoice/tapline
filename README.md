@@ -43,15 +43,31 @@ Chain hits for combo, chase accuracy, panic-quit with Esc.
 
 ## Install
 
-From source:
+Build from source with Git and a stable Rust toolchain with Cargo. On Ubuntu
+or Debian, install `libasound2-dev` before building. See
+[Getting started](docs/getting-started.md) for the prerequisite commands.
 
 ```sh
-cargo install --path .
+git clone https://github.com/unhappychoice/tapline.git
+cd tapline
+cargo install --locked --path .
 ```
+
+## Quick start
+
+```sh
+tapline --built-in
+```
+
+After the countdown, press `S`, `D`, `K`, and `L` as notes in the four
+lanes cross the judgment line. Finish the chart to see your score and accuracy,
+then press `R` to retry or any other key to exit.
+
+For build prerequisites and a first-play walkthrough, see
+[Getting started](docs/getting-started.md).
 
 ## Play
 
-For a source installation and first-play walkthrough, see [Getting started](docs/getting-started.md).
 For all options, defaults, and selection priority, see the [CLI reference](docs/cli-reference.md).
 
 ```sh
@@ -63,17 +79,20 @@ tapline --built-in --bpm 160           # play the built-in practice chart
 ```
 
 Charts with a BMS `#PREVIEW` or bmson `info.preview_music` file loop their preview
-audio while selected. Moving to another chart or leaving the selector stops
-playback. Use `--no-audio` to disable it.
+audio while selected. Charts that share a preview file keep it playing when you
+move between them. Selecting a chart without a preview or leaving the selector
+stops playback. Use `--no-audio` to disable it.
 
 Inside the selector: `↑ ↓` / `j k` to move, `PageUp` / `PageDown` to page,
 `Home` / `End` (or `g` / `G`) to jump, `Enter` to play, `Esc` / `q` to quit.
 Press `/` to edit a live, case-insensitive search across title, subtitle, and
 artist. Type to search, `Backspace` to delete, and `Enter` / `Esc` to finish
 editing without starting a chart or quitting. Press `l` outside search editing
-to cycle through the collection's lane counts and back to all lanes; `c` clears
-both conditions. The selector shows the active conditions and matching count.
-Empty results stop preview playback and cannot be played. Search and lane
+to cycle through the collection's lane counts and back to all lanes, and `v`
+to cycle the clear-status filter (all → cleared → uncleared/unplayed → all,
+based on each chart's personal-best record); `c` clears all three conditions.
+The selector shows the active conditions and matching count. Empty results
+stop preview playback and cannot be played. Search, lane, and clear-status
 conditions persist when returning from play within the same session.
 
 Gameplay requires at least `7 × lane count + 1` columns and 13 rows (99×13
