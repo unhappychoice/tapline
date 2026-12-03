@@ -3,7 +3,7 @@ use crate::chart::VolumeTarget;
 use crate::render::{AudioMode, ResultDestination};
 use crate::screen::Screen;
 use crate::{audio, chart, cli::Args, game, render};
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind},
     execute, queue, terminal,
@@ -38,6 +38,29 @@ impl PlayOptions {
             audio_lead_ms: args.audio_lead_ms,
         }
     }
+
+    /// Builds options whose `no_audio` matches the mute setting the audio
+    /// bank was actually loaded with, ignoring `args.no_audio` if it
+    /// disagrees. This keeps the countdown badge and the scheduled audio it
+    /// describes in sync for callers that prepare a `ChartAudio` separately
+    /// from the `Args` passed to playback.
+    fn from_args_and_audio(args: &Args, audio: &audio::ChartAudio<'_>) -> Result<Self> {
+        let lead_in_ms = audio.chart().lead_in_ms;
+        ensure!(
+            args.countdown_ms.is_finite() && args.countdown_ms >= 0.0,
+            "Playback countdown must be finite and non-negative"
+        );
+        ensure!(
+            args.countdown_ms == lead_in_ms,
+            "Playback countdown ({} ms) must match the chart lead-in ({} ms)",
+            args.countdown_ms,
+            lead_in_ms
+        );
+        Ok(Self {
+            no_audio: audio.muted(),
+            ..Self::from_args(args)
+        })
+    }
 }
 
 pub struct ChartPlayback<'a> {
@@ -53,12 +76,14 @@ impl<'a> ChartPlayback<'a> {
         }
     }
 
+    /// Play one attempt. The countdown must match the chart's lead-in.
     pub fn play_attempt(
         &mut self,
         out: &mut Stdout,
         args: &Args,
         identity: Option<&crate::results::Identity>,
         destination: ResultDestination,
+        records: Option<&mut crate::results::Store>,
     ) -> Result<ResultAction> {
         play_with_assets(
             out,
@@ -67,6 +92,7 @@ impl<'a> ChartPlayback<'a> {
             &mut self.images,
             identity,
             destination,
+            records,
         )
     }
 }
@@ -88,8 +114,9 @@ pub fn play_chart_with_destination(
     destination: ResultDestination,
 ) -> Result<()> {
     let mut playback = ChartPlayback::new(&chart, args.no_audio);
-    while playback.play_attempt(out, args, identity.as_ref(), destination)? == ResultAction::Retry {
-    }
+    while playback.play_attempt(out, args, identity.as_ref(), destination, None)?
+        == ResultAction::Retry
+    {}
     Ok(())
 }
 
@@ -105,6 +132,8 @@ pub fn play_attempt(
 }
 
 /// Play one attempt of the chart bound to the prepared audio.
+///
+/// The countdown must match the chart's lead-in.
 ///
 /// Each attempt gets fresh playback state and reuses any decoded samples.
 /// Passing a separate chart is a compile-time error, even if both charts
@@ -135,6 +164,7 @@ pub fn play_loaded_attempt(
         &mut ChartImages::new(audio.chart()),
         identity,
         destination,
+        None,
     )
 }
 
@@ -145,10 +175,11 @@ fn play_with_assets(
     images: &mut ChartImages<'_>,
     identity: Option<&crate::results::Identity>,
     destination: ResultDestination,
+    records: Option<&mut crate::results::Store>,
 ) -> Result<ResultAction> {
-    let opts = PlayOptions::from_args(args);
+    let opts = PlayOptions::from_args_and_audio(args, audio)?;
     let chart = audio.chart();
-    let bank = audio.start_attempt();
+    let bank = audio.start_attempt(opts.synth_mode);
     let duration_ms =
         bank.chart_duration_ms(chart, opts.auto_ks, opts.synth_mode, opts.audio_lead_ms);
     let mut chart = chart.clone();
@@ -157,7 +188,7 @@ fn play_with_assets(
     execute!(out, terminal::Clear(terminal::ClearType::All))?;
     run_game(out, &mut game, &bank, &opts, images)?;
     after_playback(bank, || {
-        let progress = save_result(identity, &game, args.auto_ks);
+        let progress = save_result(identity, &game, args.auto_ks, records);
         show_result(out, &game, &progress, destination)
     })
 }
@@ -166,14 +197,18 @@ fn save_result(
     identity: Option<&crate::results::Identity>,
     game: &game::Game,
     auto_ks: bool,
+    records: Option<&mut crate::results::Store>,
 ) -> String {
+    if !game.completed {
+        return render::format_progress(game, None);
+    }
     let Some(identity) = identity else {
         return "No chart ID for saving".into();
     };
     let Some(path) = crate::results::data_path() else {
         return "No results directory".into();
     };
-    persist_result(&path, identity, game, auto_ks)
+    persist_result(&path, identity, game, auto_ks, records)
 }
 
 fn persist_result(
@@ -181,10 +216,15 @@ fn persist_result(
     identity: &crate::results::Identity,
     game: &game::Game,
     auto_ks: bool,
+    records: Option<&mut crate::results::Store>,
 ) -> String {
     use crate::results::{self, UpdateError};
 
-    match results::update(path, identity, game, auto_ks) {
+    let result = match records {
+        Some(store) => results::update_cached(store, path, identity, game, auto_ks),
+        None => results::update(path, identity, game, auto_ks),
+    };
+    match result {
         Ok(previous) => render::format_progress(game, previous.as_ref()),
         Err(UpdateError::Read) => "Cannot read saved results".into(),
         Err(UpdateError::Lock) => "Storage error: result unsaved".into(),
@@ -257,13 +297,20 @@ fn run_frame(
     Ok(false)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenderMode {
+    Intro,
+    Gameplay,
+    SizeWarning(u16, u16),
+}
+
 struct LoopState {
     quit: bool,
     pressed_keys: HashSet<char>,
     deferred_releases: Vec<usize>,
     bgm_cursor: usize,
     note_snd_cursor: usize,
-    prev_mode: u8,
+    prev_mode: Option<RenderMode>,
     auto_notes: Vec<(f64, usize, Option<u32>)>,
     screen: Screen,
     intro_artwork: render::IntroArtwork,
@@ -318,7 +365,7 @@ impl LoopState {
             deferred_releases: Vec::new(),
             bgm_cursor: 0,
             note_snd_cursor: 0,
-            prev_mode: 0,
+            prev_mode: None,
             auto_notes,
             screen: Screen::new(),
             intro_artwork: render::IntroArtwork::default(),
@@ -366,20 +413,27 @@ fn draw_frame(
     size @ (cols, rows): (u16, u16),
     now: f64,
 ) -> Result<()> {
+    let mode = if state.paused {
+        RenderMode::SizeWarning(cols, rows)
+    } else if now < opts.countdown_ms {
+        RenderMode::Intro
+    } else {
+        RenderMode::Gameplay
+    };
     state.screen.resize(cols, rows);
-    let mode: u8 = if now < opts.countdown_ms { 1 } else { 2 };
-    if mode != state.prev_mode {
-        if mode == 2 {
+    if state.prev_mode != Some(mode) {
+        if mode != RenderMode::Intro {
             state.intro_artwork = render::IntroArtwork::default();
         }
-        queue!(state.screen, terminal::Clear(terminal::ClearType::All))?;
-        state.prev_mode = mode;
+        match mode {
+            RenderMode::SizeWarning(..) => {
+                render::draw_size_warning(&mut state.screen, game.chart().lane_count)?;
+            }
+            _ => queue!(state.screen, terminal::Clear(terminal::ClearType::All))?,
+        }
+        state.prev_mode = Some(mode);
     }
-    if state.paused {
-        state.intro_artwork = render::IntroArtwork::default();
-        render::draw_size_warning(&mut state.screen, game.chart().lane_count)?;
-        state.prev_mode = 0;
-    } else {
+    if !state.paused {
         draw_mode(state, game, bank, opts, bga, size, now)?;
     }
     Ok(())
@@ -783,9 +837,13 @@ mod tests {
         let mut bga = Presentation::with_cached_images(&mut images, false);
 
         state.update_size(&bank, &mut game, 3000.0, 40, 24);
-        for (size, wall_ms, paused, cursor) in
-            [((28, 24), 3200.0, true, 0), ((29, 24), 3400.0, false, 1)]
-        {
+        for (size, wall_ms, warning_drawn, cursor) in [
+            ((28, 24), 3200.0, true, 0),
+            ((28, 24), 3216.0, false, 0),
+            ((27, 24), 3232.0, true, 0),
+            ((27, 23), 3248.0, true, 0),
+            ((29, 24), 3400.0, false, 1),
+        ] {
             assert!(!run_frame(
                 &mut game,
                 &bank,
@@ -796,12 +854,18 @@ mod tests {
                 wall_ms,
             )
             .unwrap());
+            if state.paused && !warning_drawn {
+                assert!(!state.screen.has_touched_cells());
+            }
             let mut output = Vec::new();
             state.screen.present(&mut output).unwrap();
             let output = String::from_utf8(output).unwrap();
 
-            assert_eq!(output.contains("Paused: need 29x13"), paused);
-            assert_eq!(output.contains('═'), !paused);
+            assert_eq!(output.contains("Paused: need 29x13"), warning_drawn);
+            assert_eq!(output.contains('═'), !state.paused);
+            if state.paused && !warning_drawn {
+                assert!(output.is_empty());
+            }
             assert_eq!(state.clock_ms, 3000.0);
             assert_eq!((state.bgm_cursor, state.note_snd_cursor), (cursor, cursor));
         }
@@ -1273,7 +1337,7 @@ mod tests {
         assert!(!s.quit);
         assert_eq!(s.bgm_cursor, 0);
         assert_eq!(s.note_snd_cursor, 0);
-        assert_eq!(s.prev_mode, 0);
+        assert_eq!(s.prev_mode, None);
         assert!(s.auto_notes.is_empty());
     }
 
@@ -1374,6 +1438,49 @@ mod tests {
         let args = Args::parse_from(["tapline", "--auto-ks"]);
         let opts = PlayOptions::from_args(&args);
         assert!(opts.auto_ks);
+    }
+
+    #[test]
+    fn play_options_from_args_and_audio_follows_the_prepared_audio_mute_setting() {
+        use crate::cli::Args;
+        use clap::Parser;
+
+        let chart = chart::built_in(120.0, 2000.0);
+        for (args_no_audio, audio_no_audio) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let mut args = Args::parse_from(["tapline"]);
+            args.no_audio = args_no_audio;
+            let audio = audio::ChartAudio::load(&chart, audio_no_audio);
+            let opts = PlayOptions::from_args_and_audio(&args, &audio).unwrap();
+            assert_eq!(
+                opts.no_audio, audio_no_audio,
+                "no_audio must track the prepared audio, not args.no_audio \
+                 (args={args_no_audio}, audio={audio_no_audio})"
+            );
+        }
+    }
+
+    #[test]
+    fn prepared_options_preserve_the_cli_countdown_for_each_chart_source() {
+        use crate::cli::{load_chart, ChartChoice};
+        use clap::Parser;
+
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let choices = [
+            ChartChoice::BuiltIn,
+            ChartChoice::File(fixtures.join("sample.bms")),
+            ChartChoice::File(fixtures.join("minimal.bmson")),
+        ];
+        for countdown in ["0", "2000", "500.5"] {
+            let args = Args::parse_from(["tapline", "--countdown-ms", countdown, "--no-audio"]);
+            for choice in &choices {
+                let chart = load_chart(choice, &args).unwrap().unwrap();
+                let audio = audio::ChartAudio::load(&chart, true);
+                let opts = PlayOptions::from_args_and_audio(&args, &audio).unwrap();
+                assert_eq!(opts.countdown_ms, args.countdown_ms);
+            }
+        }
     }
 
     // ---------- fire_scheduled_audio ----------
@@ -1939,12 +2046,13 @@ mod tests {
     }
 
     #[test]
-    fn handle_key_q_uppercase_or_lowercase_both_quit() {
-        for code in [KeyCode::Char('q'), KeyCode::Char('Q')] {
+    fn quit_keys_work_while_paused() {
+        for code in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Char('Q')] {
             let mut g = ready_game();
             let mut s = LoopState::new(Vec::new());
             let bank = SampleBank::silent();
-            let start = Instant::now();
+            let now = s.update_size(&bank, &mut g, 16.0, 1, 1);
+            assert!(s.paused);
             let handled = handle_key(
                 code,
                 KeyEventKind::Press,
@@ -1952,7 +2060,7 @@ mod tests {
                 &bank,
                 &opts(false),
                 &mut s,
-                elapsed_ms(start),
+                now,
             );
             assert!(handled);
             assert!(s.quit);
@@ -2160,6 +2268,15 @@ mod result_tests {
     use super::*;
 
     #[test]
+    fn interrupted_attempt_reports_feedback_even_without_a_chart_identity() {
+        let game = game::Game::new(chart::built_in(120.0, 0.0));
+        assert_eq!(
+            save_result(None, &game, false, None),
+            "Interrupted: not saved"
+        );
+    }
+
+    #[test]
     fn result_redraws_at_each_size_until_a_key_press() {
         use crossterm::event::{KeyEvent, KeyModifiers};
 
@@ -2235,6 +2352,56 @@ mod result_tests {
     }
 
     #[test]
+    fn contended_save_displays_unsaved_result_and_accepts_dismissal() {
+        use crossterm::event::{KeyEvent, KeyModifiers};
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("results.json");
+        let original = br#"{"records":{}}"#;
+        std::fs::write(&path, original).unwrap();
+        let lock = std::fs::File::create(path.with_added_extension("lock")).unwrap();
+        lock.lock().unwrap();
+
+        let (sender, receiver) = mpsc::channel();
+        let worker_path = path.clone();
+        let worker = thread::spawn(move || {
+            let mut game = game::Game::new(chart::built_in(120.0, 0.0));
+            game.completed = true;
+            let id = crate::results::Identity::built_in(120.0);
+            let status = persist_result(&worker_path, &id, &game, false, None);
+            let mut frame = Vec::new();
+            let action = wait_for_result_action(
+                (80, 24),
+                || Ok(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))),
+                |cols, rows| {
+                    render::draw_result_content(
+                        &mut frame,
+                        &game,
+                        cols,
+                        rows,
+                        &status,
+                        ResultDestination::Selector,
+                    )
+                },
+            )
+            .unwrap();
+            sender.send((action, frame)).unwrap();
+        });
+        // The worker's own lock wait can take as long as results::LOCK_WAIT_LIMIT (10s)
+        // before it gives up and reports the result as unsaved, so this needs headroom
+        // beyond that limit.
+        let result = receiver.recv_timeout(Duration::from_secs(15));
+        drop(lock);
+        worker.join().unwrap();
+
+        let (action, frame) = result.expect("result screen should respond while the lock is held");
+        assert_eq!(action, ResultAction::Dismiss);
+        assert!(String::from_utf8(frame).unwrap().contains("result unsaved"));
+        assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+
+    #[test]
     fn storage_failures_are_non_fatal_and_corrupt_records_are_preserved() {
         let dir =
             std::env::temp_dir().join(format!("tapline-runtime-results-{}", std::process::id()));
@@ -2242,14 +2409,12 @@ mod result_tests {
         let path = dir.join("results.json");
         let id = crate::results::Identity::built_in(120.0);
         let mut game = game::Game::new(chart::built_in(120.0, 0.0));
-        assert!(persist_result(&path, &id, &game, false).contains("Interrupted"));
-        assert!(!path.exists());
         game.completed = true;
         std::fs::write(&path, "corrupt").unwrap();
-        assert!(persist_result(&path, &id, &game, false).contains("Cannot read"));
+        assert!(persist_result(&path, &id, &game, false, None).contains("Cannot read"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "corrupt");
         let blocked = path.join("results.json");
-        let status = persist_result(&blocked, &id, &game, false);
+        let status = persist_result(&blocked, &id, &game, false, None);
         assert!(
             status == "Cannot read saved results" || status.starts_with("Storage error:"),
             "unexpected result status: {status}"
@@ -2257,9 +2422,9 @@ mod result_tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "corrupt");
         std::fs::remove_file(&path).unwrap();
         game.score = 100;
-        assert!(persist_result(&path, &id, &game, false).contains("First completed"));
+        assert!(persist_result(&path, &id, &game, false, None).contains("First completed"));
         game.score = 200;
-        assert!(persist_result(&path, &id, &game, false).contains("score +100"));
+        assert!(persist_result(&path, &id, &game, false, None).contains("score +100"));
         assert!(crate::results::Store::load(&path)
             .unwrap()
             .get(&id)

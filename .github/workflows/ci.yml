@@ -85,9 +85,6 @@ jobs:
     name: coverage
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    permissions:
-      contents: read
-      id-token: write
     steps:
       - uses: actions/checkout@v7
 
@@ -102,7 +99,7 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any \
             -o Dir::Etc::sourcelist=sources.list.d/ubuntu.sources \
             -o Dir::Etc::sourceparts=- update
-          sudo apt-get -o Acquire::Retries=3 install -y libasound2-dev
+          sudo apt-get -o Acquire::Retries=3 install -y libasound2-dev ffmpeg
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -126,9 +123,35 @@ jobs:
           retention-days: 14
 
       - name: Upload coverage to Codecov
+        if: github.event_name == 'pull_request'
         uses: codecov/codecov-action@v7
         continue-on-error: true
         with:
           files: lcov.info
           fail_ci_if_error: false
-          use_oidc: ${{ github.event_name == 'push' }}
+
+  upload-coverage:
+    name: upload coverage
+    if: github.event_name == 'push'
+    needs: coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: coverage-lcov
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          files: lcov.info
+          fail_ci_if_error: false
+          use_oidc: true
