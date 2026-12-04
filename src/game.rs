@@ -547,7 +547,7 @@ fn hit_interval(chart: &Chart, index: usize) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chart::{keys_for, Chart, Note};
+    use crate::chart::{keys_for, Chart, InvisibleNote, Lane, Modifier, Note};
 
     fn chart_with(notes: Vec<Note>, lane_count: usize) -> Chart {
         Chart {
@@ -682,6 +682,35 @@ mod tests {
         Note {
             keysound,
             ..note(time_ms, lane)
+        }
+    }
+
+    #[test]
+    fn lane_modifiers_move_hit_and_empty_press_keysounds() {
+        for modifier in [Modifier::Mirror, Modifier::Random] {
+            let lanes = Lane::ordinary(4);
+            let seed = 42;
+            let (original, moved) = Lane::permutation(&lanes, modifier, seed)
+                .into_iter()
+                .enumerate()
+                .find(|&(original, moved)| original != moved)
+                .expect("modifier should move at least one lane");
+            let mut chart = chart_with(vec![note(1000.0, original)], 4);
+            chart.invisible_notes.push(InvisibleNote {
+                time_ms: 500.0,
+                lane: original,
+                keysound: 2,
+            });
+            chart.apply_modifier(modifier, seed);
+            assert_eq!(chart.keys, keys_for(4));
+
+            let mut game = Game::new(chart);
+            assert_eq!(game.hit(original, 0.0), None);
+            assert_eq!(game.hit(moved, 0.0), Some(2));
+            // An early judged hit uses the note's sound before its assignment takes effect.
+            assert_eq!(game.hit(moved, 980.0), Some(1));
+            assert_eq!(game.perfect, 1);
+            assert_eq!(game.hit(moved, 1200.0), Some(1));
         }
     }
 

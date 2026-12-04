@@ -120,10 +120,12 @@ locked to what you see. `--audio-lead-ms` shifts every scheduled sound
 
 `--modifier random` shuffles each player's key lanes once per play;
 `--modifier mirror` reverses them. `--modifier off` (the default) keeps the
-chart's original layout. Scratch lanes and double-play side boundaries are
-never touched, so key bindings and keysounds stay where they are — only
-which lane each note lands in changes. Retrying with `R` keeps the same
-shuffle; returning to the selector and loading a chart again draws a new one.
+chart's original layout. Physical key bindings and scratch lanes stay fixed,
+and notes stay on their own side in double play. With manual keysounds,
+a judged hit plays the remapped visible note's sound. Empty presses use
+assignments from the remapped visible and invisible note events in that lane.
+Retrying with `R` keeps the same shuffle. Returning to the selector and
+loading a chart again draws a new one.
 The active modifier appears in the HUD next to BPM and lane count. Set
 `TAPLINE_MODIFIER_SEED` to the same unsigned 64-bit integer to reproduce a
 RANDOM shuffle.

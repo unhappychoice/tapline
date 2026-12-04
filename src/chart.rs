@@ -252,7 +252,10 @@ impl Chart {
     }
 
     /// Applies a RANDOM/MIRROR key-lane permutation to notes, invisible notes,
-    /// mines, and resolved BGA switch triggers.
+    /// mines, and resolved BGA switch triggers while keeping lane roles and
+    /// physical key bindings fixed. Note events carry their sample IDs with
+    /// them, so manual judged hits use the remapped visible note's sound and
+    /// empty presses use assignments from remapped visible and invisible events.
     pub fn apply_modifier(&mut self, modifier: Modifier, seed: u64) {
         self.modifier = modifier;
         if modifier == Modifier::Off {

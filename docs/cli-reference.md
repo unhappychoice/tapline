@@ -61,11 +61,13 @@ tapline --built-in --bpm 90 --countdown-ms 500
 | ------ | ------- | -------- |
 | `--modifier <off\|random\|mirror>` | `off` | Leave the chart's key-lane layout unchanged, shuffle it once per play, or reverse it. |
 
-Both `random` and `mirror` only permute each player's `Key`-role lanes;
-scratch lanes and double-play side boundaries are fixed points, and key
-bindings and keysounds stay with their lane. Retrying with `R` keeps the
-same shuffle; loading a chart again (including from the selector) draws a
-new one. The active modifier appears in the HUD. Set `TAPLINE_MODIFIER_SEED`
+Both `random` and `mirror` permute each player's `Key`-role lanes within
+that player's side. Physical key bindings and scratch lanes stay fixed.
+With manual keysounds, a judged hit plays the remapped visible note's sound.
+Empty presses use assignments from the remapped visible and invisible note
+events in that lane. Retrying with `R` keeps the same shuffle. Loading a
+chart again (including from the selector) draws a new one. The active
+modifier appears in the HUD. Set `TAPLINE_MODIFIER_SEED`
 to reproduce a `random` shuffle, the same way `TAPLINE_RANDOM_SEED`
 reproduces a BMS branch draw.
 
