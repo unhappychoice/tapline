@@ -52,6 +52,10 @@ impl<T: SegmentValue> SegmentTree<T> {
         }
     }
 
+    pub(crate) fn leaf(&self, index: usize) -> T {
+        self.bounds[self.leaves + index]
+    }
+
     /// Top-down traversal pruning subtrees for which `prune` returns true,
     /// returning the leaf indices that survive.
     pub(crate) fn traverse(&self, prune: impl Fn(T) -> bool) -> Vec<usize> {

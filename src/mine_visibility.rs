@@ -44,8 +44,12 @@ impl MineIndex {
                 a.min(b) > approach || a.max(b) < -60.0
             })
             .into_iter()
-            .map(|i| &mines[i])
-            .filter(|mine| !mine.exploded)
+            .filter_map(|i| {
+                let mine = &mines[i];
+                let (coordinate, _, _) = self.tree.leaf(i);
+                (!mine.exploded && (-60.0..=approach).contains(&frame.transform(coordinate)))
+                    .then_some(mine)
+            })
             .collect()
     }
 
@@ -120,6 +124,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn zero_speed_hides_mines_with_overflowed_scroll_coordinates() {
+        let chart = Chart {
+            scroll: vec![ScrollEvent {
+                time_ms: 0.0,
+                multiplier: f64::MAX,
+            }],
+            speed: vec![ScrollEvent {
+                time_ms: 0.0,
+                multiplier: 0.0,
+            }],
+            ..Chart::default()
+        };
+        let scroll = ScrollMap::new(&chart.scroll);
+        let frame = scroll.frame(&chart, 0.0);
+        let mines = [mine(1.0), mine(2.0)];
+        let index = MineIndex::new(&mines, &scroll);
+
+        assert!(frame.distance(mines[1].time_ms).is_nan());
+        let visible = index.visible(&mines, &frame, 0.0, 1000.0);
+        assert_eq!(visible.len(), 1);
+        assert!(std::ptr::eq(visible[0], &mines[0]));
     }
 
     #[test]
