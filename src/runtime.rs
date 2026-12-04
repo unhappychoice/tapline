@@ -199,6 +199,9 @@ fn save_result(
     auto_ks: bool,
     records: Option<&mut crate::results::Store>,
 ) -> String {
+    if !game.completed {
+        return render::format_progress(game, None);
+    }
     let Some(identity) = identity else {
         return "No chart ID for saving".into();
     };
@@ -2265,6 +2268,15 @@ mod result_tests {
     use super::*;
 
     #[test]
+    fn interrupted_attempt_reports_feedback_even_without_a_chart_identity() {
+        let game = game::Game::new(chart::built_in(120.0, 0.0));
+        assert_eq!(
+            save_result(None, &game, false, None),
+            "Interrupted: not saved"
+        );
+    }
+
+    #[test]
     fn result_redraws_at_each_size_until_a_key_press() {
         use crossterm::event::{KeyEvent, KeyModifiers};
 
@@ -2397,8 +2409,6 @@ mod result_tests {
         let path = dir.join("results.json");
         let id = crate::results::Identity::built_in(120.0);
         let mut game = game::Game::new(chart::built_in(120.0, 0.0));
-        assert!(persist_result(&path, &id, &game, false, None).contains("Interrupted"));
-        assert!(!path.exists());
         game.completed = true;
         std::fs::write(&path, "corrupt").unwrap();
         assert!(persist_result(&path, &id, &game, false, None).contains("Cannot read"));
