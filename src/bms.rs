@@ -1061,11 +1061,10 @@ fn promote_lnobj(notes: &mut Vec<Note>, lnobj: u32) {
         let mut prev: Option<usize> = None;
         for &i in lane_indices {
             if notes[i].keysound == Some(lnobj) {
-                if let Some(p) = prev {
+                drop_set.insert(i);
+                if let Some(p) = prev.take() {
                     notes[p].end_ms = Some(notes[i].time_ms);
-                    drop_set.insert(i);
                 }
-                prev = None;
             } else {
                 prev = Some(i);
             }
@@ -4209,6 +4208,26 @@ Always
         assert_eq!(chart.notes.len(), 1);
         assert!((chart.notes[0].time_ms - 4000.0).abs() < 1e-6);
         assert_eq!(chart.notes[0].end_ms, Some(7000.0));
+    }
+
+    #[test]
+    fn load_discards_unpaired_visible_lnobj_terminators() {
+        let dir = tempdir();
+        let path = dir.join("song.bms");
+        for (rows, start_ms, end_ms, keysound) in [
+            ("#00111:ZZ\n#00211:01ZZ\n", 4000.0, 5000.0, 1),
+            ("#00111:01ZZZZ00\n", 2000.0, 2500.0, 1),
+            ("#00111:ZZ\n#00251:ZZ01\n", 4000.0, 5000.0, 1295),
+        ] {
+            std::fs::write(&path, format!("#BPM 120\n#LNOBJ ZZ\n{rows}")).unwrap();
+            let chart = load(&path, 0.0).unwrap();
+            assert_eq!(chart.notes.len(), 1, "{rows}");
+            let note = &chart.notes[0];
+            assert_eq!(note.time_ms, start_ms);
+            assert_eq!(note.end_ms, Some(end_ms));
+            assert_eq!(note.keysound, Some(keysound));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
