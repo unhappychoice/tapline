@@ -1,14 +1,17 @@
 mod bga_extensions;
 use crate::assets::AssetIndex;
 use crate::chart::{
-    BgaEvent, BgaLayer, BgmEvent, Chart, ExRankEvent, InvisibleNote, Lane, LnMode, Mine, Note,
-    ScrollEvent, TextEvent, VolumeEvent, VolumeTarget,
+    BgaEvent, BgaLayer, BgmEvent, Chart, ExRankEvent, InvisibleNote, Lane, LnMode, Mine, Modifier,
+    Note, ScrollEvent, TextEvent, VolumeEvent, VolumeTarget,
 };
 use anyhow::{ensure, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const AUDIO_EXTENSIONS: &[&str] = &["wav", "ogg", "mp3", "flac"];
+// A power of two bounds the hit and visibility tree sizes after rounding.
+const MAX_NOTE_SLOTS: usize = 1 << 18;
 
 #[derive(Debug, Clone)]
 pub struct ChartMeta {
@@ -55,7 +58,7 @@ pub(crate) fn parse_meta(
         headers: pass,
         channels: raw,
         draws_random,
-    } = parse_source(bytes, seed)?;
+    } = parse_source(path, bytes, seed)?;
     build_timeline(&raw, &pass, 0.0)?;
     let acc = collect_lane_occupancy(&raw, &pass, if is_pms(path) { PMS_LANES } else { P1_LANES });
     let p2_acc = if is_pms(path) {
@@ -63,7 +66,7 @@ pub(crate) fn parse_meta(
     } else {
         collect_lane_occupancy(&raw, &pass, P2_LANES)
     };
-    let mode = detect_mode(path, pass.player, &raw, &acc, &p2_acc);
+    let mode = detect_mode(path, pass.player, &acc, &p2_acc);
     let meta = ChartMeta {
         preview: None,
         path: path.to_path_buf(),
@@ -105,7 +108,7 @@ pub fn load_with_seed(path: &Path, lead_in_ms: f64, seed: u64) -> Result<Chart> 
 pub(crate) fn load_bytes(path: &Path, bytes: &[u8], lead_in_ms: f64, seed: u64) -> Result<Chart> {
     let ParsedSource {
         headers, channels, ..
-    } = parse_source(bytes, seed)?;
+    } = parse_source(path, bytes, seed)?;
     let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
     build_chart(headers, channels, dir, path, lead_in_ms)
 }
@@ -116,7 +119,7 @@ struct ParsedSource {
     draws_random: bool,
 }
 
-fn parse_source(bytes: &[u8], seed: u64) -> Result<ParsedSource> {
+fn parse_source(path: &Path, bytes: &[u8], seed: u64) -> Result<ParsedSource> {
     let (text, draws_random) = resolve_branches(&decode_text(bytes), seed);
     let mut headers = HeaderPass::for_text(&text);
     let mut channels = Vec::new();
@@ -126,11 +129,31 @@ fn parse_source(bytes: &[u8], seed: u64) -> Result<ParsedSource> {
             None => headers.absorb(line)?,
         }
     }
+    check_note_slot_budget(&channels, is_pms(path))?;
     Ok(ParsedSource {
         headers,
         channels,
         draws_random,
     })
+}
+
+fn check_note_slot_budget(channels: &[(u32, String, String)], pms: bool) -> Result<()> {
+    let mut slots = 0;
+    for (_, _, data) in channels.iter().filter(|(_, channel, _)| {
+        if pms {
+            is_side_channel(channel, PMS_LANES)
+        } else {
+            is_side_channel(channel, P1_LANES) || is_side_channel(channel, P2_LANES)
+        }
+    }) {
+        // Empty and duplicate slots also occupy space in decoded rows.
+        slots += data.len() / 2;
+        ensure!(
+            slots <= MAX_NOTE_SLOTS,
+            "BMS chart exceeds the note slot budget of {MAX_NOTE_SLOTS} slots"
+        );
+    }
+    Ok(())
 }
 
 fn is_pms(path: &Path) -> bool {
@@ -230,7 +253,7 @@ fn build_chart(
     let text_events = collect_text_events(&raw, &timeline, &pass.text_defs, pass.base);
     let exrank_events = collect_exrank_events(&raw, &timeline, &pass.exrank_defs, pass.base);
     let bmp_paths = resolve_bmp_paths(&assets, &pass.bmp_defs);
-    let mode = detect_mode(path, pass.player, &raw, &acc.occupancy, &p2_acc.occupancy);
+    let mode = detect_mode(path, pass.player, &acc.occupancy, &p2_acc.occupancy);
     let lane_count = mode.playable_lane_count(&acc.occupancy, &p2_acc.occupancy);
     let p1_lane_count = mode.side_lane_count(&acc.occupancy);
     let p2_lane_count = mode.side_lane_count(&p2_acc.occupancy);
@@ -286,11 +309,8 @@ fn build_chart(
         }));
     }
     invisible_notes.sort_by(|a, b| a.time_ms.total_cmp(&b.time_ms));
-    p2_invisible_notes.sort_by(|a, b| a.time_ms.total_cmp(&b.time_ms));
     notes.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
     mines.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
-    p2_notes.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
-    p2_mines.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
     bgm.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
     bga.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap());
     let max_measure = raw
@@ -307,19 +327,11 @@ fn build_chart(
         .unwrap_or(0);
     let duration_ms = timeline.end_time(max_measure) + 2500.0;
     ensure!(duration_ms.is_finite(), "BMS duration must be finite");
-    let last_event_ms = notes
-        .iter()
-        .map(|note| note.end_ms.unwrap_or(note.time_ms))
-        .chain(mines.iter().map(|mine| mine.time_ms))
-        .chain(invisible_notes.iter().map(|note| note.time_ms))
-        .chain(bgm.iter().map(|event| event.time_ms))
-        .chain(bga.iter().map(|event| event.time_ms))
-        .chain(text_events.iter().map(|event| event.time_ms))
-        .fold(f64::NEG_INFINITY, f64::max);
-    let trailing_stop_completion_ms = timeline
-        .has_stop_after(last_event_ms)
-        .then_some(duration_ms);
-    Ok(Chart {
+    ensure!(
+        crate::scroll::coordinates_are_finite(&scroll, duration_ms),
+        "BMS scroll rate change overflows to a non-finite position"
+    );
+    let mut chart = Chart {
         title: pass.title,
         subtitle: pass.subtitle,
         artist: pass.artist,
@@ -345,10 +357,7 @@ fn build_chart(
         volume_events: collect_volume_events(&raw, &timeline),
         notes,
         mines,
-        p2_notes,
-        p2_mines,
         invisible_notes,
-        p2_invisible_notes,
         bgm,
         object_id_base: pass.base,
         bga,
@@ -357,17 +366,32 @@ fn build_chart(
         bmp_paths,
         scroll,
         speed,
+        lead_in_ms,
         duration_ms,
-        trailing_stop_completion_ms,
+        trailing_stop_completion_ms: None,
         lane_count,
         keys: Lane::bindings(&lanes),
         lanes,
+        modifier: Modifier::Off,
         wav_paths,
         wav_fallbacks: HashMap::new(),
         sample_settings: pass.sample_settings,
         sample_slices: HashMap::new(),
         sound_layers: HashMap::new(),
-    })
+    };
+    let last_event_ms = chart
+        .notes
+        .iter()
+        .map(|note| note.end_ms.unwrap_or(note.time_ms))
+        .chain(chart.mines.iter().map(|mine| mine.time_ms))
+        .chain(chart.invisible_notes.iter().map(|note| note.time_ms))
+        .chain(chart.bgm.iter().map(|event| event.time_ms))
+        .chain(chart.last_visual_event_ms())
+        .fold(f64::NEG_INFINITY, f64::max);
+    chart.trailing_stop_completion_ms = timeline
+        .has_stop_after(last_event_ms)
+        .then_some(duration_ms);
+    Ok(chart)
 }
 
 fn collect_chart_sides(
@@ -429,15 +453,12 @@ fn collect_lane_occupancy(
     lanes: LaneMap,
 ) -> SideOccupancy {
     let note_lines = raw.iter().filter(|(_, ch, _)| is_side_channel(ch, lanes));
-    let raw = merge_note_lines(note_lines, lanes, pass);
+    let merged = merge_note_lines(note_lines, lanes, pass);
     let mut occupancy = SideOccupancy::default();
     let mut long_counts = HashMap::<usize, usize>::new();
-    for (_, ch, data) in &raw {
+    for (_, ch, slots) in &merged {
         let mine = (lanes.mine)(ch);
-        let count = parse_slots(data, if mine.is_some() { 36 } else { pass.base })
-            .into_iter()
-            .filter(|slot| *slot != 0)
-            .count();
+        let count = slots.iter().filter(|slot| **slot != 0).count();
         if let Some(lane) = (lanes.long)(ch) {
             *long_counts.entry(lane).or_default() += count;
         } else if count > 0 {
@@ -465,7 +486,6 @@ fn long_lane_is_populated(endpoint_count: usize, lntype: u8) -> bool {
 struct BmsMode {
     keys_per_side: usize,
     double_play: bool,
-    scratch: bool,
     reserve_seven: bool,
     declared_sides: bool,
 }
@@ -494,7 +514,6 @@ impl BmsMode {
 fn detect_mode(
     path: &Path,
     player: Option<u8>,
-    raw: &[(u32, String, String)],
     acc: &SideOccupancy,
     p2_acc: &SideOccupancy,
 ) -> BmsMode {
@@ -503,7 +522,6 @@ fn detect_mode(
         return BmsMode {
             keys_per_side: 9,
             double_play: false,
-            scratch: false,
             reserve_seven: false,
             declared_sides: false,
         };
@@ -513,14 +531,9 @@ fn detect_mode(
         || (matches!(player, Some(2 | 3))
             && p2_acc.lanes.0.iter().any(|lane| matches!(lane, 5 | 6)));
     let double_play = matches!(player, Some(2 | 3)) || p2_acc.playable;
-    let scratch = raw.iter().any(|(_, ch, data)| {
-        matches!(ch.as_str(), "16" | "26" | "56" | "66" | "D6" | "E6")
-            && parse_slots(data, 36).iter().any(|slot| *slot != 0)
-    });
     BmsMode {
         keys_per_side: if extended { 7 } else { 5 },
         double_play,
-        scratch,
         reserve_seven: extension.eq_ignore_ascii_case("bme"),
         declared_sides: matches!(player, Some(2 | 3)),
     }
@@ -564,7 +577,6 @@ fn p2_mine_channel_to_lane(ch: &str) -> Option<usize> {
 thread_local! {
     static MATERIALIZATION_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DECODED_SLOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static MERGED_PAYLOAD_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn accumulate_side(
@@ -581,11 +593,10 @@ fn accumulate_side(
     let merged = merge_note_lines(note_lines, lanes, pass);
     let merged = merged.as_slice();
     let mut acc = ChartAcc::default();
-    for (measure, ch, data) in merged {
+    for (measure, ch, slots) in merged {
         if let Some(lane) = (lanes.normal)(ch) {
-            push_normal_slots(&mut acc, lane, *measure, data, timeline, base);
+            push_normal_slots(&mut acc, lane, *measure, slots, timeline);
         } else if let Some(lane) = (lanes.invisible)(ch) {
-            let slots = parse_slots(data, base);
             slots
                 .iter()
                 .enumerate()
@@ -611,46 +622,42 @@ fn accumulate_side(
         promote_lnobj(&mut acc.notes, lnobj);
     }
     if pass.lntype == 2 {
-        materialize_continuous_long_notes(&mut acc, merged, timeline, lanes.long, base);
+        materialize_continuous_long_notes(&mut acc, merged, timeline, lanes.long);
     } else {
-        materialize_long_notes_with(&mut acc, merged, timeline, lanes.long, base);
+        materialize_long_notes_with(&mut acc, merged, timeline, lanes.long);
     }
     materialize_mines_with(&mut acc, merged, timeline, lanes.mine);
     acc
 }
 
+type DecodedNoteRow<'a> = (u32, &'a str, Vec<u32>);
+
 fn merge_note_lines<'a>(
     raw: impl Iterator<Item = &'a (u32, String, String)>,
     lanes: LaneMap,
     pass: &HeaderPass,
-) -> Vec<(u32, String, String)> {
-    let mut seen = HashSet::new();
-    #[cfg(test)]
+) -> Vec<DecodedNoteRow<'a>> {
     let mut merged: Vec<_> = raw
-        .map(|row| {
-            MERGED_PAYLOAD_BYTES.with(|bytes| bytes.set(bytes.get() + row.2.len()));
-            row.clone()
+        .map(|(measure, ch, data)| {
+            let base = if (lanes.mine)(ch).is_some() {
+                36
+            } else {
+                pass.base
+            };
+            (*measure, ch.as_str(), parse_slots(data, base))
         })
         .collect();
-    #[cfg(not(test))]
-    let mut merged: Vec<_> = raw.cloned().collect();
-    for (measure, ch, data) in merged.iter_mut().rev() {
-        let slots = if (lanes.mine)(ch).is_some() {
-            parse_slots(data, 36)
-        } else if (lanes.normal)(ch).is_some()
-            || (pass.lntype != 2 && (lanes.long)(ch).is_some())
-            || (lanes.invisible)(ch).is_some()
-        {
-            parse_slots(data, pass.base)
-        } else {
+    let mut seen = HashSet::new();
+    for (measure, ch, slots) in merged.iter_mut().rev() {
+        if pass.lntype == 2 && (lanes.long)(ch).is_some() {
             continue;
-        };
+        }
         let n = slots.len();
-        for (i, _) in slots.iter().enumerate().filter(|(_, slot)| **slot != 0) {
+        for (i, slot) in slots.iter_mut().enumerate().filter(|(_, slot)| **slot != 0) {
             let divisor = greatest_common_divisor(i, n);
-            let position = (*measure, ch.clone(), i / divisor, n / divisor);
+            let position = (*measure, *ch, i / divisor, n / divisor);
             if !seen.insert(position) {
-                data.replace_range(i * 2..i * 2 + 2, "00");
+                *slot = 0;
             }
         }
     }
@@ -669,11 +676,9 @@ fn push_normal_slots(
     acc: &mut ChartAcc,
     lane: usize,
     measure: u32,
-    data: &str,
+    slots: &[u32],
     timeline: &Timeline,
-    base: u32,
 ) {
-    let slots = parse_slots(data, base);
     let n = slots.len();
     if n == 0 {
         return;
@@ -716,17 +721,15 @@ fn push_bgm_slots(acc: &mut ChartAcc, measure: u32, data: &str, timeline: &Timel
 
 fn materialize_long_notes_with(
     acc: &mut ChartAcc,
-    raw: &[(u32, String, String)],
+    rows: &[DecodedNoteRow<'_>],
     timeline: &Timeline,
     lane_of: fn(&str) -> Option<usize>,
-    base: u32,
 ) {
     let mut per_lane: HashMap<usize, Vec<(f64, u32)>> = HashMap::new();
-    for (measure, ch, data) in raw {
+    for (measure, ch, slots) in rows {
         let Some(lane) = lane_of(ch) else {
             continue;
         };
-        let slots = parse_slots(data, base);
         let n = slots.len();
         if n == 0 {
             continue;
@@ -766,18 +769,16 @@ fn materialize_long_notes_with(
 
 fn materialize_continuous_long_notes(
     acc: &mut ChartAcc,
-    raw: &[(u32, String, String)],
+    rows: &[DecodedNoteRow<'_>],
     timeline: &Timeline,
     lane_of: fn(&str) -> Option<usize>,
-    base: u32,
 ) {
     let mut per_lane: HashMap<usize, Vec<(MeasurePosition, MeasurePosition, u32)>> = HashMap::new();
     // The stable sort keeps the last-defined slot first among equal starts.
-    for (measure, ch, data) in raw.iter().rev() {
+    for (measure, ch, slots) in rows.iter().rev() {
         let Some(lane) = lane_of(ch) else {
             continue;
         };
-        let slots = parse_slots(data, base);
         let n = slots.len();
         per_lane.entry(lane).or_default().extend(
             slots
@@ -845,15 +846,14 @@ impl MeasurePosition {
 
 fn materialize_mines_with(
     acc: &mut ChartAcc,
-    raw: &[(u32, String, String)],
+    rows: &[DecodedNoteRow<'_>],
     timeline: &Timeline,
     lane_of: fn(&str) -> Option<usize>,
 ) {
-    for (measure, ch, data) in raw {
+    for (measure, ch, slots) in rows {
         let Some(lane) = lane_of(ch) else {
             continue;
         };
-        let slots = parse_slots(data, 36);
         let n = slots.len();
         if n == 0 {
             continue;
@@ -940,7 +940,7 @@ fn bga_channel_to_layer(ch: &str) -> Option<BgaLayer> {
 fn collect_text_events(
     raw: &[(u32, String, String)],
     timeline: &Timeline,
-    defs: &HashMap<u32, String>,
+    defs: &HashMap<u32, Arc<str>>,
     base: u32,
 ) -> Vec<TextEvent> {
     let mut events: Vec<_> = raw
@@ -952,7 +952,7 @@ fn collect_text_events(
             slots.into_iter().enumerate().filter_map(move |(i, id)| {
                 defs.get(&id).filter(|_| id != 0).map(|text| TextEvent {
                     time_ms: timeline.time_at(*measure, i as f64 / count as f64),
-                    text: text.clone(),
+                    text: Arc::clone(text),
                 })
             })
         })
@@ -1386,7 +1386,7 @@ struct HeaderPass {
     speed_defs: HashMap<u32, f64>,
     stp_events: Vec<TimingEvent>,
     bmp_defs: HashMap<u32, String>,
-    text_defs: HashMap<u32, String>,
+    text_defs: HashMap<u32, Arc<str>>,
     lnobj: Option<u32>,
     lntype: u8,
     bga_extensions: crate::bga::Extensions,
@@ -1560,7 +1560,7 @@ impl HeaderPass {
                     if rest.len() == 2 {
                         if let Some(id) = parse_id(rest, self.base) {
                             self.text_defs
-                                .insert(id, crate::terminal_text::sanitize(val));
+                                .insert(id, crate::terminal_text::sanitize(val).into());
                         }
                     }
                 } else if let Some((rest, definitions)) = up
@@ -1686,15 +1686,7 @@ impl LaneSet {
 }
 
 pub(crate) fn random_seed() -> u64 {
-    std::env::var("TAPLINE_RANDOM_SEED")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or_else(|| {
-            use std::hash::{BuildHasher, Hasher};
-            std::collections::hash_map::RandomState::new()
-                .build_hasher()
-                .finish()
-        })
+    crate::random_seed::from_env_or_random("TAPLINE_RANDOM_SEED")
 }
 
 const RNG_OFFSET: u64 = 0x9E3779B97F4A7C15;
@@ -1999,6 +1991,50 @@ fn resolve_wavs(assets: &AssetIndex, defs: &HashMap<u32, String>) -> HashMap<u32
 mod tests {
     use super::*;
 
+    #[test]
+    fn rejects_dense_charts_before_decoding_note_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        for (extension, second_channel) in [("bms", "21"), ("pms", "24")] {
+            let path = dir.path().join(format!("dense.{extension}"));
+            let dense = "01".repeat(MAX_NOTE_SLOTS / 2);
+            let source = format!("#BPM 120\n#00111:{dense}\n#001{second_channel}:{dense}01\n");
+            assert!((source.len() as u64) < crate::chart_file::MAX_CHART_BYTES);
+            std::fs::write(&path, source).unwrap();
+
+            DECODED_SLOTS.with(|slots| slots.set(0));
+            MATERIALIZATION_CALLS.with(|calls| calls.set(0));
+            let errors = [
+                read_meta_with_seed(&path, 0).unwrap_err(),
+                load_with_seed(&path, 0.0, 0)
+                    .err()
+                    .expect("dense chart accepted"),
+            ];
+            for error in errors {
+                assert_eq!(
+                    error.to_string(),
+                    format!("BMS chart exceeds the note slot budget of {MAX_NOTE_SLOTS} slots")
+                );
+            }
+            DECODED_SLOTS.with(|slots| assert_eq!(slots.get(), 0));
+            MATERIALIZATION_CALLS.with(|calls| assert_eq!(calls.get(), 0));
+        }
+    }
+
+    #[test]
+    fn note_slot_budget_preserves_deduplication_and_timing_at_the_limit() {
+        let path = Path::new("boundary.bms");
+        let padding = "00".repeat(MAX_NOTE_SLOTS - 6);
+        let source = format!("#BPM 120\n#00111:0001\n#00111:00000203\n#00211:{padding}\n");
+        read_meta_bytes(path, source.as_bytes(), 0).unwrap();
+        let chart = load_bytes(path, source.as_bytes(), 0.0, 0).unwrap();
+        let notes: Vec<_> = chart
+            .notes
+            .iter()
+            .map(|n| (n.time_ms, n.keysound))
+            .collect();
+        assert_eq!(notes, [(3000.0, Some(2)), (3500.0, Some(3))]);
+    }
+
     fn tempdir() -> PathBuf {
         use std::sync::atomic::{AtomicU32, Ordering};
         static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -2027,7 +2063,7 @@ mod tests {
         assert_eq!(meta.comment, "Song details");
         let chart = load(&path, 0.0).unwrap();
         assert_eq!(chart.text_events.len(), 1);
-        assert_eq!(chart.text_events[0].text, "Chorus");
+        assert_eq!(chart.text_events[0].text.as_ref(), "Chorus");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2147,11 +2183,30 @@ mod tests {
         let path = dir.join("text.bms");
         std::fs::write(&path, "#BPM 120\n#BPM01 240\n#STOP01 48\n#TEXT01 First\x1b[2J\x07\n#songZZ 日本語\n#TEXT02\n#00299:ZZ02\n#00199:000100XX\n#00102:0.5\n#00108:01\n#00109:01\n#TEXT00 Ignored\n#00099:00\n").unwrap();
         let chart = load(&path, 500.0).unwrap();
-        let texts: Vec<_> = chart.text_events.iter().map(|e| e.text.as_str()).collect();
+        let texts: Vec<_> = chart.text_events.iter().map(|e| e.text.as_ref()).collect();
         assert_eq!(texts, vec!["First[2J", "日本語", ""]);
         let times: Vec<_> = chart.text_events.iter().map(|e| e.time_ms).collect();
         assert_eq!(times, vec![2875.0, 3250.0, 3750.0]);
         assert!(chart.duration_ms > times[2]);
+    }
+
+    #[test]
+    fn repeated_song_text_events_share_the_sanitized_definition() {
+        let dir = tempdir();
+        let path = dir.join("repeated_text.bms");
+        std::fs::write(
+            &path,
+            "#BPM 120\n#TEXT01 日本\x1b\x07語\n#00199:01000100\n#00299:01\n",
+        )
+        .unwrap();
+        let chart = load(&path, 500.0).unwrap();
+        assert_eq!(chart.text_events.len(), 3);
+        for (event, time_ms) in chart.text_events.iter().zip([2500.0, 3500.0, 4500.0]) {
+            assert_eq!(event.time_ms, time_ms);
+            assert_eq!(event.text.as_ref(), "日本語");
+            assert!(Arc::ptr_eq(&event.text, &chart.text_events[0].text));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2164,7 +2219,7 @@ mod tests {
         )
         .unwrap();
         let chart = load(&path, 500.0).unwrap();
-        assert_eq!(chart.text_events[0].text, "Chorus");
+        assert_eq!(chart.text_events[0].text.as_ref(), "Chorus");
         assert_eq!(chart.text_events[0].time_ms, 2500.0);
         assert_eq!(chart.bga[0].layer, BgaLayer::Overlay2);
         assert_eq!(chart.bga[0].time_ms, chart.text_events[0].time_ms);
@@ -2190,7 +2245,7 @@ mod tests {
         .unwrap();
         let chart = load(&path, 500.0).unwrap();
         assert_eq!(chart.text_events.len(), 1);
-        assert_eq!(chart.text_events[0].text, "Chorus");
+        assert_eq!(chart.text_events[0].text.as_ref(), "Chorus");
         assert_eq!(chart.text_events[0].time_ms, 2500.0);
         assert_eq!(chart.volume_events.len(), 2);
         assert_eq!(chart.volume_events[0].target, VolumeTarget::Bgm);
@@ -2230,7 +2285,7 @@ mod tests {
                 chart
                     .text_events
                     .iter()
-                    .map(|e| e.text.as_str())
+                    .map(|e| e.text.as_ref())
                     .collect::<Vec<_>>(),
                 expected
             );
@@ -2253,7 +2308,7 @@ mod tests {
         .iter()
         .for_each(|line| pass.absorb(line).unwrap());
         assert_eq!(pass.text_defs.len(), 1);
-        assert_eq!(pass.text_defs.get(&1).unwrap(), "Last");
+        assert_eq!(pass.text_defs[&1].as_ref(), "Last");
     }
 
     #[test]
@@ -2352,6 +2407,20 @@ mod tests {
     }
 
     #[test]
+    fn load_rejects_a_finite_scroll_rate_that_overflows_the_accumulated_coordinate() {
+        let path = std::path::Path::new("overflow.bms");
+        let source = "#BPM 120\n#SCROLL01 1e308\n#SCROLL02 1\n#000SC:01\n#001SC:02\n#00211:0101\n";
+        assert!(load_bytes(path, source.as_bytes(), 0.0, 0).is_err());
+    }
+
+    #[test]
+    fn load_rejects_an_extreme_scroll_rate_left_active_with_no_later_reset() {
+        let path = std::path::Path::new("unreset_overflow.bms");
+        let source = "#BPM 120\n#SCROLL01 1e308\n#000SC:01\n#00111:0101\n";
+        assert!(load_bytes(path, source.as_bytes(), 0.0, 0).is_err());
+    }
+
+    #[test]
     fn extended_wav_parses_flags_in_order_and_keeps_filename_spaces() {
         let mut pass = HeaderPass::default();
         pass.absorb("exwav0E vFp -2000 22050 -10000 sound file.wav")
@@ -2386,9 +2455,9 @@ mod tests {
         .unwrap();
         let chart = load(&path, 0.0).unwrap();
         assert_eq!(chart.text_events.len(), 2);
-        assert_eq!(chart.text_events[0].text, "Upper");
+        assert_eq!(chart.text_events[0].text.as_ref(), "Upper");
         assert_eq!(chart.text_events[0].time_ms, chart.notes[0].time_ms);
-        assert_eq!(chart.text_events[1].text, "Lower");
+        assert_eq!(chart.text_events[1].text.as_ref(), "Lower");
         assert_eq!(chart.text_events[1].time_ms, chart.notes[1].time_ms);
         assert_eq!(chart.scroll[0].multiplier, 0.5);
         assert_eq!(chart.speed[0].multiplier, 2.0);
@@ -2484,7 +2553,6 @@ mod tests {
             .notes
             .iter()
             .any(|n| n.keysound == Some(36) && n.end_ms.is_some()));
-        assert!(chart.p2_notes.iter().all(|n| n.keysound == Some(36)));
         assert_eq!(chart.mines[0].damage, 10);
         assert_eq!(read_meta(&path).unwrap().lane_count, chart.lane_count);
     }
@@ -2577,8 +2645,6 @@ mod tests {
                 assert_eq!(chart.lane_count, 9);
                 assert_eq!(read_meta(&path).unwrap().lane_count, 9);
                 assert_eq!(chart.keys, crate::chart::keys_for(9));
-                assert!(chart.p2_notes.is_empty());
-                assert!(chart.p2_mines.is_empty());
                 assert_eq!(chart.bgm.len(), 1);
                 let mut lanes = if channels.starts_with('D') {
                     assert!(chart.notes.is_empty());
@@ -2617,18 +2683,18 @@ mod tests {
     fn sparse_pms_and_bme_reserve_their_declared_lanes() {
         let dir = tempdir();
         let cases = [
-            ("#00111:01", 4, 1, 0),
-            ("#00115:01", 5, 1, 0),
-            ("#00119:01", 7, 1, 0),
-            ("#00119:01\n#00129:01", 14, 2, 0),
-            ("#00115:01\n#00125:01", 10, 2, 0),
-            ("#00116:01", 6, 1, 0),
-            ("#00119:01\n#00116:01", 8, 2, 0),
-            ("#00116:01\n#00126:01", 12, 2, 0),
-            ("#00119:01\n#00129:01\n#00116:01\n#00126:01", 16, 4, 0),
+            ("#00111:01", 4, 1),
+            ("#00115:01", 5, 1),
+            ("#00119:01", 7, 1),
+            ("#00119:01\n#00129:01", 14, 2),
+            ("#00115:01\n#00125:01", 10, 2),
+            ("#00116:01", 6, 1),
+            ("#00119:01\n#00116:01", 8, 2),
+            ("#00116:01\n#00126:01", 12, 2),
+            ("#00119:01\n#00129:01\n#00116:01\n#00126:01", 16, 4),
         ];
         for extension in ["bms", "bme"] {
-            for (channels, count, notes, p2) in cases {
+            for (channels, count, notes) in cases {
                 let path = dir.join(format!("song.{extension}"));
                 std::fs::write(&path, format!("#BPM 120\n{channels}\n")).unwrap();
                 let chart = load(&path, 0.0).unwrap();
@@ -2642,7 +2708,6 @@ mod tests {
                 assert_eq!(chart.lane_count, expected);
                 assert_eq!(read_meta(&path).unwrap().lane_count, expected);
                 assert_eq!(chart.notes.len(), notes);
-                assert_eq!(chart.p2_notes.len(), p2);
             }
         }
         let path = dir.join("sparse.pms");
@@ -2678,7 +2743,6 @@ mod tests {
         assert_eq!(chart.invisible_notes.len(), 2);
         assert!(chart.invisible_notes.iter().all(|note| note.lane == 8));
         assert!(chart.invisible_notes.iter().all(|note| note.keysound == 10));
-        assert!(chart.p2_invisible_notes.is_empty());
         let text = "#BASE 62\n#EXBPM0A 120\n#exbpm0a 240";
         let mut pass = HeaderPass::for_text(text);
         header_lines(text).for_each(|line| pass.absorb(line).unwrap());
@@ -3020,8 +3084,7 @@ mod tests {
             .notes
             .iter()
             .any(|n| n.lane == 4 && n.end_ms.is_some()));
-        assert!(chart.p2_notes.is_empty());
-        assert!(chart.p2_mines.is_empty());
+        assert_eq!(chart.mines.len(), 1);
         assert_eq!(chart.mines[0].lane, 4);
         assert_eq!(chart.mines[0].damage, 220);
     }
@@ -3053,8 +3116,9 @@ mod tests {
         let chart = load(&path, 0.0).unwrap();
         assert_eq!(read_meta(&path).unwrap().lane_count, chart.lane_count);
         assert_eq!(chart.lane_count, 14, "P1 7K + P2 7K → single 14K chart");
-        assert!(
-            chart.p2_notes.is_empty(),
+        assert_eq!(
+            chart.notes.len(),
+            9,
             "P2 pool is drained into the main pool"
         );
         // The lane-0 P2 note should be relocated to lane 7 (P1 lane_count offset).
@@ -3067,8 +3131,8 @@ mod tests {
             .notes
             .iter()
             .any(|n| n.lane == 7 && n.end_ms.is_some()));
+        assert_eq!(chart.mines.len(), 1);
         assert_eq!(chart.mines[0].lane, 13);
-        assert!(chart.p2_mines.is_empty());
     }
 
     #[test]
@@ -3137,6 +3201,47 @@ mod tests {
     }
 
     #[test]
+    fn bga_switch_triggers_follow_modified_lanes() {
+        let path = tempdir().join("switch.bms");
+        for channel in ["11", "16", "17"] {
+            std::fs::write(
+                &path,
+                format!(
+                    "#BPM 120\n#00111:01\n#00216:01\n#SWBGA01 100:0:{channel}:1:255,0,0,0 01\n#000A5:01\n"
+                ),
+            )
+            .unwrap();
+            let original = load(&path, 0.0).unwrap();
+            for modifier in [Modifier::Mirror, Modifier::Random] {
+                let mut chart = original.clone();
+                chart.apply_modifier(modifier, 0);
+                let expected = match channel {
+                    "11" => {
+                        assert_ne!(chart.notes[0].lane, original.notes[0].lane);
+                        Some(chart.notes[0].lane)
+                    }
+                    "16" => {
+                        assert_eq!(chart.notes[1].lane, original.notes[1].lane);
+                        Some(chart.notes[1].lane)
+                    }
+                    _ => None,
+                };
+                assert_eq!(chart.bga_extensions.switches[&1].lane, expected);
+                for lane in 0..chart.lane_count {
+                    let mut playback = crate::bga::SwitchPlayback::new(&chart.bga_extensions);
+                    playback.press(&chart, lane, 0.0);
+                    assert_eq!(
+                        playback.active,
+                        expected
+                            .filter(|&target| target == lane)
+                            .map(|target| (1, target, 0.0))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn double_play_merges_both_sides_and_matches_metadata() {
         let dir = tempdir();
         let path = dir.join("song.bms");
@@ -3157,8 +3262,6 @@ mod tests {
             assert_eq!(chart.lane_count, left + right);
             assert_eq!(read_meta(&path).unwrap().lane_count, chart.lane_count);
             assert_eq!(chart.keys.len(), chart.lane_count);
-            assert!(chart.p2_notes.is_empty());
-            assert!(chart.p2_mines.is_empty());
             if !p2.is_empty() {
                 assert!(chart.notes.iter().any(|n| n.lane == left + right - 1));
             }
@@ -3257,28 +3360,46 @@ mod tests {
             std::fs::write(&path, format!("#BPM 120\n#00101:{bgm}\n#00111:01\n")).unwrap();
             DECODED_SLOTS.with(|slots| slots.set(0));
             assert_eq!(read_meta_with_seed(&path, 0).unwrap().lane_count, 4);
-            // Only the P1 slot is decoded, once during merge and once during occupancy.
-            DECODED_SLOTS.with(|slots| assert_eq!(slots.get(), 2));
+            // Only the P1 slot is decoded.
+            DECODED_SLOTS.with(|slots| assert_eq!(slots.get(), 1));
             assert_eq!(load_with_seed(&path, 0.0, 0).unwrap().lane_count, 4);
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn loading_never_copies_bgm_payloads_as_bgm_size_grows() {
+    fn loading_decodes_each_slot_of_a_dense_note_row_once() {
+        let dir = tempdir();
+        let path = dir.join("dense-notes.bms");
+        let empty_slots = "00".repeat(9_999);
+        std::fs::write(
+            &path,
+            format!("#BPM 60\n#BASE 62\n#00111:{empty_slots}0a\n"),
+        )
+        .unwrap();
+
+        DECODED_SLOTS.with(|slots| slots.set(0));
+        let chart = load_with_seed(&path, 0.0, 0).unwrap();
+        DECODED_SLOTS.with(|slots| assert_eq!(slots.get(), 10_000));
+        assert_eq!(chart.notes.len(), 1);
+        assert_eq!(chart.notes[0].keysound, Some(36));
+        assert!((chart.notes[0].time_ms - 7999.6).abs() < 1e-6);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn loading_decodes_bgm_and_note_slots_once_as_bgm_size_grows() {
         let dir = tempdir();
         let path = dir.join("dense-bgm-load.bms");
         for count in [1, 10_000] {
             let bgm = "01".repeat(count);
             // Single-play chart: no P2 channels present.
             std::fs::write(&path, format!("#BPM 120\n#00101:{bgm}\n#00111:01\n")).unwrap();
-            MERGED_PAYLOAD_BYTES.with(|bytes| bytes.set(0));
+            DECODED_SLOTS.with(|slots| slots.set(0));
             let chart = load_with_seed(&path, 0.0, 0).unwrap();
-            // Neither side clones the "01" BGM row during duplicate-note merging.
-            MERGED_PAYLOAD_BYTES.with(|bytes| assert_eq!(bytes.get(), 2));
+            DECODED_SLOTS.with(|slots| assert_eq!(slots.get(), count + 1));
             assert_eq!(chart.bgm.len(), count);
             assert_eq!(chart.notes.len(), 1);
-            assert!(chart.p2_notes.is_empty());
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -3369,12 +3490,11 @@ mod tests {
             chart.bgm.iter().map(|e| e.keysound).collect::<Vec<_>>(),
             (1..=8).collect::<Vec<_>>()
         );
-        assert!(
-            chart.p2_notes.is_empty(),
+        assert_eq!(
+            chart.notes.len(),
+            3,
             "P2 pool is drained into the main pool"
         );
-        assert!(chart.p2_mines.is_empty());
-        assert!(chart.p2_invisible_notes.is_empty());
         let plain_p2 = chart
             .notes
             .iter()
@@ -3455,8 +3575,9 @@ mod tests {
         )
         .unwrap();
         let chart = load(&path, 0.0).unwrap();
-        assert!(chart.p2_notes.is_empty());
-        assert!(chart.p2_mines.is_empty());
+        assert_eq!(chart.lane_count, 4, "single play keeps a single lane width");
+        assert_eq!(chart.notes.len(), 1);
+        assert!(chart.mines.is_empty());
     }
 
     #[test]
@@ -4198,7 +4319,6 @@ Always
         .unwrap();
         let chart = load(&path, 250.0).unwrap();
         assert_eq!(chart.lane_count, 9);
-        assert!(chart.p2_notes.is_empty());
         let notes: Vec<_> = chart
             .notes
             .iter()
@@ -4475,16 +4595,16 @@ Always
     #[test]
     fn mode_detection_combines_extension_player_and_channels() {
         let cases = [
-            ("song.bms", None, "15", 5, false, false),
-            ("song.bme", Some(1), "11", 7, false, false),
-            ("song.BME", Some(3), "11", 7, true, false),
-            ("song.bml", Some(3), "19", 7, true, false),
-            ("song.bms", Some(3), "11", 5, true, false),
-            ("song.bme", Some(2), "26", 7, true, true),
-            ("song.bml", None, "56", 5, false, true),
-            ("song.pms", Some(3), "16", 9, false, false),
+            ("song.bms", None, "15", 5, false),
+            ("song.bme", Some(1), "11", 7, false),
+            ("song.BME", Some(3), "11", 7, true),
+            ("song.bml", Some(3), "19", 7, true),
+            ("song.bms", Some(3), "11", 5, true),
+            ("song.bme", Some(2), "26", 7, true),
+            ("song.bml", None, "56", 5, false),
+            ("song.pms", Some(3), "16", 9, false),
         ];
-        for (name, player, channel, keys_per_side, double_play, scratch) in cases {
+        for (name, player, channel, keys_per_side, double_play) in cases {
             let raw = vec![(1, channel.to_string(), "0101".to_string())];
             let (_, acc, p2_acc) = collect_chart_sides(
                 &raw,
@@ -4495,17 +4615,10 @@ Always
             )
             .unwrap();
             assert_eq!(
-                detect_mode(
-                    Path::new(name),
-                    player,
-                    &raw,
-                    &acc.occupancy,
-                    &p2_acc.occupancy
-                ),
+                detect_mode(Path::new(name), player, &acc.occupancy, &p2_acc.occupancy),
                 BmsMode {
                     keys_per_side,
                     double_play,
-                    scratch,
                     reserve_seven: name.to_ascii_lowercase().ends_with(".bme"),
                     declared_sides: !name.ends_with("pms") && matches!(player, Some(2 | 3)),
                 },
@@ -4554,15 +4667,16 @@ Always
     #[test]
     fn declared_modes_preserve_scratch_layouts_and_millisecond_stops() {
         let dir = tempdir();
-        for (name, player, channels, count, scratch_lanes) in [
-            ("single.bme", 1, "#00116:01", 8, vec![7]),
-            ("double.bme", 3, "#00116:01\n#00126:02", 16, vec![7, 15]),
-            ("double.bms", 2, "#00116:01\n#00126:02", 12, vec![5, 11]),
+        for (name, player, channels, count, notes_len, scratch_lanes) in [
+            ("single.bme", 1, "#00116:01", 8, 1, vec![7]),
+            ("double.bme", 3, "#00116:01\n#00126:02", 16, 2, vec![7, 15]),
+            ("double.bms", 2, "#00116:01\n#00126:02", 12, 2, vec![5, 11]),
             (
                 "extended.bms",
                 3,
                 "#00116:01\n#00129:02\n#00126:03",
                 14,
+                3,
                 vec![5, 13],
             ),
         ] {
@@ -4575,7 +4689,11 @@ Always
             let chart = load(&path, 0.0).unwrap();
             assert_eq!(chart.lane_count, count, "{name}");
             assert_eq!(read_meta(&path).unwrap().lane_count, count, "{name}");
-            assert!(chart.p2_notes.is_empty(), "{name}");
+            assert_eq!(
+                chart.notes.len(),
+                notes_len,
+                "{name}: P2 pool is drained into the main pool"
+            );
             scratch_lanes.iter().for_each(|lane| {
                 assert!(
                     chart
@@ -4605,7 +4723,6 @@ Always
         assert_eq!(chart.invisible_notes[0].keysound, 36);
         assert_eq!(chart.invisible_notes[1].lane, 13);
         assert_eq!(chart.invisible_notes[1].keysound, 10);
-        assert!(chart.p2_invisible_notes.is_empty());
     }
 
     #[test]

@@ -206,6 +206,10 @@ pub struct SampleBank {
     /// Draining a bounded number per start amortizes reclamation instead of
     /// rescanning every live handle on each `start_sound` call.
     cleanup_queue: RefCell<VecDeque<u32>>,
+    /// IDs currently present in `cleanup_queue`, so retriggering the same ID
+    /// before its stale entry is drained updates that entry in place instead
+    /// of appending another one (see issue #491).
+    queued_ids: RefCell<HashSet<u32>>,
     pub enabled: bool,
     /// Number of `wav_paths` entries that failed to decode.
     pub decode_failures: usize,
@@ -265,6 +269,7 @@ impl SampleBank {
             data,
             playing: RefCell::new(HashMap::new()),
             cleanup_queue: RefCell::new(VecDeque::new()),
+            queued_ids: RefCell::new(HashSet::new()),
         }
     }
 
@@ -300,9 +305,10 @@ impl SampleBank {
                     HitSound::Sample(id) => Some(id),
                     _ => None,
                 };
-                let fallback_end = chart
-                    .duration_ms
-                    .max(time + f64::from(HIT_SYNTH_DURATION_MS) + 32.0);
+                // A sound that cannot actually start (missing BGM sample, silent
+                // automatic keysound) must not extend playback by its shifted
+                // schedule time; fall back to the chart's own duration estimate.
+                let fallback_end = chart.duration_ms;
                 id.and_then(|id| {
                     self.sound_ids(&id)
                         .iter()
@@ -448,13 +454,20 @@ impl SampleBank {
             previous.stop();
         }
         let mut cleanup_queue = self.cleanup_queue.borrow_mut();
-        cleanup_queue.push_back(id);
+        let mut queued_ids = self.queued_ids.borrow_mut();
+        if queued_ids.insert(id) {
+            cleanup_queue.push_back(id);
+        }
         for _ in 0..Self::CLEANUP_BATCH {
             let Some(candidate) = cleanup_queue.pop_front() else {
                 break;
             };
+            queued_ids.remove(&candidate);
             match playing.get(&candidate).map(voice::VoiceHandle::is_live) {
-                Some(true) => cleanup_queue.push_back(candidate),
+                Some(true) => {
+                    queued_ids.insert(candidate);
+                    cleanup_queue.push_back(candidate);
+                }
                 Some(false) => {
                     playing.remove(&candidate);
                 }
@@ -1004,6 +1017,42 @@ mod tests {
     }
 
     #[test]
+    fn duration_classifies_bms_stops_using_eligible_visual_effects() {
+        let bank = duration_bank();
+        for (visual, trailing_stop, completion) in [
+            ("#0020B:80", None, 10500.0),
+            ("#ARGB01 255,1,2,3\n#002A1:01", None, 10500.0),
+            (
+                "#SWBGA01 100:500:11:0:255,0,0,0 01\n#002A5:01",
+                None,
+                10500.0,
+            ),
+            ("#002A1:01", Some(12500.0), 12500.0),
+            (
+                "#SWBGA01 100:500:17:0:255,0,0,0 01\n#002A5:01",
+                Some(10500.0),
+                10500.0,
+            ),
+            ("#0000B:80", Some(10500.0), 10500.0),
+        ] {
+            let source = format!("#BPM 120\n#00011:01\n#STOP01 384\n#00109:01\n{visual}\n");
+            let chart = crate::bms::load_bytes(
+                std::path::Path::new("chart.bms"),
+                source.as_bytes(),
+                0.0,
+                0,
+            )
+            .unwrap();
+            assert_eq!(chart.trailing_stop_completion_ms, trailing_stop, "{visual}");
+            assert_eq!(
+                bank.chart_duration_ms(&chart, false, false, 0.0),
+                completion,
+                "{visual}"
+            );
+        }
+    }
+
+    #[test]
     fn duration_reaches_trailing_bga_with_and_without_audio() {
         let mut bank = duration_bank();
         let dir = std::env::temp_dir().join(format!("tapline-trailing-bga-{}", std::process::id()));
@@ -1342,6 +1391,56 @@ mod tests {
         assert_eq!(bank.chart_duration_ms(&chart, false, false, 0.0), 30000.0);
         Arc::make_mut(&mut bank.data).samples.clear();
         assert_eq!(bank.chart_duration_ms(&chart, false, false, 0.0), 30000.0);
+    }
+
+    #[test]
+    fn missing_bgm_and_silent_auto_keysound_do_not_extend_past_ordinary_deadline() {
+        let large_negative_lead = -60000.0;
+        let chart = crate::chart::Chart {
+            duration_ms: 2500.0,
+            notes: vec![crate::chart::Note {
+                time_ms: 1000.0,
+                ..Default::default()
+            }],
+            bgm: vec![crate::chart::BgmEvent {
+                time_ms: 2000.0,
+                keysound: 2,
+            }],
+            ..Default::default()
+        };
+        let bank = duration_bank_with_length(1000);
+        assert!(!bank.data.samples.contains_key(&2));
+        // Without the fix this would be 2000 - (-60000) + 1032 == 63032.
+        assert_eq!(
+            bank.chart_duration_ms(&chart, false, false, large_negative_lead),
+            2500.0
+        );
+        // A silent automatic keysound (no decoded sample, synth fallback
+        // disabled) must not extend playback either.
+        let mut auto_chart = chart.clone();
+        auto_chart.notes[0].keysound = Some(2);
+        auto_chart.bgm.clear();
+        assert_eq!(
+            bank.chart_duration_ms(&auto_chart, true, false, large_negative_lead),
+            2500.0
+        );
+        // Delayed sounds that can actually start still extend playback.
+        let mut playable_chart = crate::chart::Chart {
+            duration_ms: 2500.0,
+            bgm: vec![crate::chart::BgmEvent {
+                time_ms: 2000.0,
+                keysound: 1,
+            }],
+            ..Default::default()
+        };
+        let lead = -5000.0;
+        let start = (2000.0_f64 - lead).max(0.0);
+        let expected = start + 1032.0;
+        playable_chart.duration_ms = bank.chart_duration_ms(&playable_chart, false, false, lead);
+        assert_eq!(playable_chart.duration_ms, expected);
+        let mut game = crate::game::Game::new(playable_chart);
+        assert!(!game.advance_completion(expected - 1.0));
+        assert!(game.advance_completion(expected));
     }
 
     #[test]
@@ -1735,6 +1834,45 @@ mod tests {
     }
 
     #[test]
+    fn retriggering_a_live_sample_keeps_one_cleanup_queue_entry() {
+        let mut bank = SampleBank::silent();
+        Arc::make_mut(&mut bank.data)
+            .samples
+            .insert(1, sustained_sample());
+
+        let mut previous = bank.start_voice(1, 1.0).unwrap();
+        for _ in 0..10_000 {
+            let current = bank.start_voice(1, 1.0).unwrap();
+            assert_eq!(
+                previous.next(),
+                None,
+                "retriggering should stop the previous voice for the id"
+            );
+            assert!(
+                bank.cleanup_queue.borrow().len() <= 1,
+                "cleanup queue should keep at most one entry for a retriggered id, got {:?}",
+                bank.cleanup_queue.borrow()
+            );
+            previous = current;
+        }
+        assert_eq!(bank.playing.borrow().len(), 1);
+
+        Arc::make_mut(&mut bank.data)
+            .samples
+            .insert(2, DecodedSample::new(1, 44_100, Arc::new(vec![0.5])));
+        drop(bank.start_voice(2, 1.0).unwrap());
+        assert!(bank.playing.borrow().contains_key(&2));
+
+        previous = bank.start_voice(1, 1.0).unwrap();
+        assert!(
+            !bank.playing.borrow().contains_key(&2),
+            "finished handles should still be reclaimed"
+        );
+        assert_eq!(bank.playing.borrow().len(), 1);
+        let _ = previous.next();
+    }
+
+    #[test]
     fn different_ids_keep_playing_even_when_they_share_sample_data() {
         let mut bank = SampleBank::silent();
         let sample = sustained_sample();
@@ -2009,4 +2147,4 @@ where
 }
 
 #[cfg(test)]
-mod allocation_tests;
+pub(crate) mod allocation_tests;

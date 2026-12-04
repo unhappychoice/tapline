@@ -13,7 +13,7 @@ use std::{
 
 pub(super) struct Decoder(Child);
 
-// Each decoded frame owns a distinct allocation that is shared through EOF.
+// Published frames own their pixels and can be shared through EOF.
 #[derive(Clone)]
 pub(super) struct Frame(pub(super) Arc<RgbaImage>);
 
@@ -25,7 +25,8 @@ impl PartialEq for Frame {
 
 impl Eq for Frame {}
 
-const SEEK_THRESHOLD: u64 = 30;
+pub(super) const SEEK_THRESHOLD: u64 = 30;
+const MAX_INPUT_PIXELS: u32 = 10_000_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Start {
@@ -72,7 +73,7 @@ impl Video {
 
     fn with_decoder(path: &Path, decoder: &Path, start: Start) -> Option<(Decoder, Self)> {
         let mut child = Decoder(
-            decoder_command(path, decoder, start)
+            decoder_command(path, decoder, start, MAX_INPUT_PIXELS)
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
                 .stdout(Stdio::piped())
@@ -81,31 +82,13 @@ impl Video {
         );
         let mut stdout = child.0.stdout.take()?;
         let (sender, frames) = sync_channel(2);
-        let first = start.frame_index();
-        let target = Arc::new(AtomicU64::new(first));
+        let target = Arc::new(AtomicU64::new(start.frame_index()));
         let requested = Arc::clone(&target);
         std::thread::Builder::new()
             .spawn(move || {
-                let mut index = first;
-                let mut last = None;
-                loop {
-                    let mut bytes = vec![0; (SIZE * SIZE * 4) as usize];
-                    if stdout.read_exact(&mut bytes).is_err() {
-                        if let Some((index, frame)) = last {
-                            let _ = sender.send((index, frame, true));
-                        }
-                        break;
-                    }
-                    let frame = Frame(Arc::new(RgbaImage::from_raw(SIZE, SIZE, bytes).unwrap()));
-                    if start != Start::End
-                        && (index == first || index >= requested.load(Ordering::Relaxed))
-                        && sender.send((index, frame.clone(), false)).is_err()
-                    {
-                        break;
-                    }
-                    last = Some((index, frame));
-                    index += 1;
-                }
+                decode_frames(&mut stdout, start, &requested, |frame| {
+                    sender.send(frame).is_ok()
+                });
             })
             .ok()?;
         Some((child, Self::from_frames(frames, target)))
@@ -120,10 +103,11 @@ impl Video {
         }
     }
 
-    pub fn is_behind(&self, target: u64) -> bool {
-        self.current
-            .as_ref()
-            .is_some_and(|(index, _, eof)| !eof && target.saturating_sub(*index) > SEEK_THRESHOLD)
+    pub fn needs_seek(&self, target: u64, start: Start, skipped_ahead: bool) -> bool {
+        self.current.as_ref().is_some_and(|(index, _, eof)| {
+            !eof && target.saturating_sub(*index) > SEEK_THRESHOLD
+                && (*index > start.frame_index() || skipped_ahead)
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -164,7 +148,52 @@ impl Video {
     }
 }
 
-fn decoder_command(path: &Path, decoder: &Path, start: Start) -> Command {
+fn decode_frames(
+    mut reader: impl Read,
+    start: Start,
+    requested: &AtomicU64,
+    mut send: impl FnMut(DecodedFrame) -> bool,
+) {
+    let first = start.frame_index();
+    let mut index = first;
+    let mut scratch = Vec::new();
+    let mut pending = Vec::new();
+    let mut last_sent = None;
+    loop {
+        scratch.resize((SIZE * SIZE * 4) as usize, 0);
+        if reader.read_exact(&mut scratch).is_err() {
+            break;
+        }
+        if start != Start::End && (index == first || index >= requested.load(Ordering::Relaxed)) {
+            let frame = frame_from_pixels(std::mem::take(&mut scratch));
+            if !send((index, frame.clone(), false)) {
+                return;
+            }
+            last_sent = Some(frame);
+            scratch = std::mem::take(&mut pending);
+        } else {
+            // A short read may overwrite scratch before EOF. Keep the last complete pixels.
+            std::mem::swap(&mut scratch, &mut pending);
+            last_sent = None;
+        }
+        index += 1;
+    }
+
+    let last = if pending.is_empty() {
+        last_sent
+    } else {
+        Some(frame_from_pixels(pending))
+    };
+    if let Some(frame) = last {
+        send((index - 1, frame, true));
+    }
+}
+
+fn frame_from_pixels(bytes: Vec<u8>) -> Frame {
+    Frame(Arc::new(RgbaImage::from_raw(SIZE, SIZE, bytes).unwrap()))
+}
+
+fn decoder_command(path: &Path, decoder: &Path, start: Start, max_input_pixels: u32) -> Command {
     let mut command = Command::new(decoder);
     let timing = match start {
         Start::Beginning | Start::Frame(_) => {
@@ -191,6 +220,7 @@ fn decoder_command(path: &Path, decoder: &Path, start: Start) -> Command {
             "-v", "error", "-nostdin",
             "-format_whitelist", "mov,matroska,avi,mpeg,mpegvideo,mpegts,m4v",
             "-protocol_whitelist", "file",
+            "-max_pixels", &max_input_pixels.to_string(),
             "-i",
         ])
         .arg(path)
@@ -212,6 +242,74 @@ impl Drop for Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn end_recovery_reuses_pixel_buffers_and_returns_the_last_complete_frame() {
+        for count in [2, 9000] {
+            let frame_size = u64::from(SIZE * SIZE * 4);
+            let input = std::io::repeat(0)
+                .take((count - 1) * frame_size)
+                .chain(std::io::repeat(42).take(frame_size))
+                .chain(&[99; 13][..]);
+            let mut output = None;
+
+            let allocations = crate::audio::allocation_tests::count_allocations(|| {
+                decode_frames(input, Start::End, &AtomicU64::new(0), |frame| {
+                    assert!(output.replace(frame).is_none());
+                    true
+                });
+            });
+
+            // Two pixel buffers and one Arc for the published frame.
+            assert!(
+                allocations <= 3,
+                "{allocations} allocations for {count} frames"
+            );
+            let (index, frame, eof) = output.unwrap();
+            assert_eq!(index, count - 1);
+            assert!(eof);
+            assert!(frame.0.as_raw().iter().all(|&byte| byte == 42));
+        }
+    }
+
+    #[test]
+    fn playback_preserves_published_pixels_when_catching_up() {
+        let frame_size = (SIZE * SIZE * 4) as usize;
+        let mut input = vec![0; 3 * frame_size];
+        for (pixels, value) in input.chunks_exact_mut(frame_size).zip([10, 20, 30]) {
+            pixels.fill(value);
+        }
+        input.extend_from_slice(&[99; 13]);
+
+        for target in [2, 3] {
+            let mut output = Vec::new();
+            decode_frames(
+                input.as_slice(),
+                Start::Beginning,
+                &AtomicU64::new(target),
+                |frame| {
+                    output.push(frame);
+                    true
+                },
+            );
+
+            let ((last_index, last_frame, eof), published) = output.split_last().unwrap();
+            let (_, first_frame, _) = &published[0];
+            let expected_indices: &[u64] = if target == 2 { &[0, 2] } else { &[0] };
+            assert_eq!(
+                published.iter().map(|frame| frame.0).collect::<Vec<_>>(),
+                expected_indices
+            );
+            assert!(published.iter().all(|(_, _, eof)| !eof));
+            assert!(first_frame.0.as_raw().iter().all(|&byte| byte == 10));
+            assert_eq!(*last_index, 2);
+            assert!(last_frame.0.as_raw().iter().all(|&byte| byte == 30));
+            assert!(*eof);
+            if target == 2 {
+                assert!(*last_frame == published[1].1);
+            }
+        }
+    }
 
     #[test]
     fn sparse_video_seek_matches_continuous_frames_and_transition_times() {
@@ -242,7 +340,11 @@ mod tests {
             .unwrap()
             .success());
 
-        let decode = |start| decoder_command(&path, decoder, start).output().unwrap();
+        let decode = |start| {
+            decoder_command(&path, decoder, start, MAX_INPUT_PIXELS)
+                .output()
+                .unwrap()
+        };
         let continuous = decode(Start::Beginning);
         let seeks = [45, 90, 120, 135].map(|index| (index, decode(Start::Frame(index))));
         std::fs::remove_file(path).unwrap();
@@ -262,6 +364,51 @@ mod tests {
     }
 
     #[test]
+    fn input_pixel_limit_rejects_frames_before_output_at_every_start() {
+        let decoder = Path::new("ffmpeg");
+        if Command::new(decoder).arg("-version").output().is_err() {
+            eprintln!("Skipping video integration test: ffmpeg is not installed");
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pixel-limit.mp4");
+        assert!(Command::new(decoder)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:s=128x128:r=2:d=2",
+                "-c:v",
+                "mpeg4",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+
+        for start in [Start::Beginning, Start::Frame(45), Start::End] {
+            let allowed = decoder_command(&path, decoder, start, MAX_INPUT_PIXELS)
+                .output()
+                .unwrap();
+            assert!(allowed.status.success(), "{start:?}: {:?}", allowed.stderr);
+            assert!(!allowed.stdout.is_empty(), "{start:?}: no frames");
+
+            let output = decoder_command(&path, decoder, start, 8192)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{start:?}: {stderr}");
+            assert!(output.stdout.is_empty(), "{start:?}: emitted a frame");
+            assert!(
+                stderr.contains("max pixel count 8192"),
+                "{start:?}: {stderr}"
+            );
+        }
+    }
+
+    #[test]
     fn disguised_playlist_is_rejected_before_demuxing() {
         let decoder = Path::new("ffmpeg");
         if Command::new(decoder).arg("-version").output().is_err() {
@@ -271,7 +418,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("tapline-playlist-{}.mp4", std::process::id()));
         std::fs::write(&path, "ffconcat version 1.0\n").unwrap();
-        let output = decoder_command(&path, decoder, Start::Beginning).output();
+        let output = decoder_command(&path, decoder, Start::Beginning, MAX_INPUT_PIXELS).output();
         std::fs::remove_file(path).unwrap();
         let output = output.unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -320,12 +467,54 @@ mod tests {
     }
 
     #[test]
+    fn worker_stays_usable_after_a_request_fails_to_open() {
+        use super::super::video_worker::Worker;
+        use std::{
+            path::PathBuf,
+            sync::mpsc::channel,
+            time::{Duration, Instant},
+        };
+
+        let (attempted, attempts) = channel();
+        let mut attempt = 0u32;
+        let worker = Worker::start(move |_, _| {
+            attempted.send(()).unwrap();
+            attempt += 1;
+            (attempt > 1).then(|| ((), Video::test_frame([9, 9, 9, 255])))
+        })
+        .unwrap();
+
+        worker.request(Some(PathBuf::from("broken.mp4")), Start::Beginning);
+        attempts.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            worker.take_video().is_none(),
+            "a failed open must not produce a video"
+        );
+
+        // The next request succeeds, proving the worker recovered rather than
+        // getting stuck after the earlier failed open.
+        worker.request(Some(PathBuf::from("video.mp4")), Start::Beginning);
+        attempts.recv_timeout(Duration::from_secs(5)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if worker.take_video().is_some() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "worker stuck after a failed open"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
     fn delayed_frames_hold_until_a_new_frame_arrives() {
         let (sender, frames) = sync_channel(2);
         let mut video = video_with_frames(frames);
         assert!(video.frame(0.0).is_none());
         assert!(video.frame(34.0).is_none());
-        assert!(!video.is_behind(1800));
+        assert!(!video.needs_seek(1800, Start::Beginning, true));
 
         let first = Frame(Arc::new(RgbaImage::new(SIZE, SIZE)));
         sender.send((0, first.clone(), false)).unwrap();
@@ -345,7 +534,7 @@ mod tests {
     }
 
     #[test]
-    fn playback_keeps_a_slow_seek_until_its_first_frame_arrives() {
+    fn playback_keeps_a_slow_seek_while_the_decoder_catches_up() {
         let (sender, frames) = sync_channel(1);
         let mut playback = super::super::Playback {
             start: Start::Frame(1800),
@@ -353,17 +542,108 @@ mod tests {
             ..Default::default()
         };
         let path = Path::new("video.mp4");
-        assert!(playback.frame(path, 62_000.0).is_none());
+        for elapsed in (60_000..61_500).step_by(16) {
+            assert!(playback.frame(path, f64::from(elapsed)).is_none());
+        }
         assert_eq!(playback.start, Start::Frame(1800));
 
         let first = Frame(Arc::new(RgbaImage::new(SIZE, SIZE)));
         sender.send((1800, first.clone(), false)).unwrap();
-        assert!(playback.frame(path, 62_000.0) == Some(first.clone()));
-        assert_eq!(playback.start, Start::Frame(1860));
-        assert!(playback.frame(path, 63_000.0) == Some(first));
+        assert!(playback.frame(path, 61_500.0) == Some(first.clone()));
+        assert!(playback.frame(path, 61_520.0) == Some(first));
+        assert_eq!(playback.start, Start::Frame(1800));
+
+        let caught_up = Frame(Arc::new(RgbaImage::new(SIZE, SIZE)));
+        sender.send((1846, caught_up.clone(), false)).unwrap();
+        assert!(playback.frame(path, 61_540.0) == Some(caught_up));
+        let next = Frame(Arc::new(RgbaImage::new(SIZE, SIZE)));
+        sender.send((1847, next.clone(), false)).unwrap();
+        assert!(playback.frame(path, 61_570.0) == Some(next));
+        assert_eq!(playback.start, Start::Frame(1800));
+    }
+
+    #[test]
+    fn playback_seeks_when_the_first_frame_arrives_after_a_polling_gap() {
+        let (sender, frames) = sync_channel(1);
+        let mut playback = super::super::Playback {
+            video: Some(video_with_frames(frames)),
+            ..Default::default()
+        };
+        let path = Path::new("video.mp4");
+        assert!(playback.frame(path, 0.0).is_none());
+        assert!(playback.frame(path, 1500.0).is_none());
+
+        let first = Frame(Arc::new(RgbaImage::new(SIZE, SIZE)));
+        sender.send((0, first.clone(), false)).unwrap();
+        assert!(playback.frame(path, 1516.0) == Some(first));
+        assert_eq!(playback.start, Start::Frame(45));
     }
 
     fn video_with_frames(frames: Receiver<DecodedFrame>) -> Video {
         Video::from_frames(frames, Arc::new(AtomicU64::new(0)))
+    }
+
+    #[test]
+    fn is_empty_once_the_decoder_thread_exits_without_producing_a_frame() {
+        let (sender, frames) = sync_channel::<DecodedFrame>(1);
+        drop(sender);
+        let mut video = video_with_frames(frames);
+        assert!(video.frame(0.0).is_none());
+        assert!(video.is_empty());
+    }
+
+    #[test]
+    fn open_decodes_real_frames_through_the_worker_thread_until_eof() {
+        use std::time::{Duration, Instant};
+
+        let decoder = Path::new("ffmpeg");
+        if Command::new(decoder).arg("-version").output().is_err() {
+            eprintln!("Skipping video integration test: ffmpeg is not installed");
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("tapline-open-{}.mp4", std::process::id()));
+        assert!(Command::new(decoder)
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:s=64x64:r=30:d=1",
+                "-c:v",
+                "mpeg4",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+
+        let (_child, mut video) = Video::open(&path, Start::Beginning).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if video.frame(0.0).is_some() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Timed out waiting for the first frame"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!video.is_empty());
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            video.frame(100_000.0);
+            if video.reached_eof() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Timed out waiting for EOF");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        std::fs::remove_file(&path).unwrap();
     }
 }
