@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 pub(crate) struct SelectionPreview<T> {
-    selected: Option<usize>,
+    requested_path: Option<PathBuf>,
     sink: Option<Player>,
     work: Arc<(Mutex<Work<T>>, Condvar)>,
 }
@@ -36,29 +36,24 @@ impl<T: Send + 'static> SelectionPreview<T> {
             .name("tapline-preview".into())
             .spawn(move || load_previews(&worker, load))?;
         Ok(Self {
-            selected: None,
+            requested_path: None,
             sink: None,
             work,
         })
     }
 
-    pub(crate) fn update(
-        &mut self,
-        selected: Option<usize>,
-        path: Option<&Path>,
-        play: impl FnOnce(T) -> Player,
-    ) {
+    pub(crate) fn update(&mut self, path: Option<&Path>, play: impl FnOnce(T) -> Player) {
         let (lock, wake) = &*self.work;
-        let changed = self.selected != selected;
+        let changed = self.requested_path.as_deref() != path;
         if changed {
             self.sink.take().inspect(Player::stop);
-            self.selected = selected;
+            self.requested_path = path.map(Path::to_path_buf);
         }
         let mut work = lock.lock().unwrap();
         if changed {
             work.generation += 1;
             work.ready = None;
-            work.pending = selected.and(path).map(Path::to_path_buf);
+            work.pending = self.requested_path.clone();
             wake.notify_one();
         }
         let ready = work.ready.take();
@@ -205,18 +200,16 @@ mod tests {
         })
         .unwrap();
         let timeout = Duration::from_secs(2);
-        let update = |preview: &mut SelectionPreview<_>, index, path: Option<&str>| {
-            preview.update(index, path.map(Path::new), |_| {
-                panic!("stale preview played")
-            });
+        let update = |preview: &mut SelectionPreview<_>, path: Option<&str>| {
+            preview.update(path.map(Path::new), |_| panic!("stale preview played"));
         };
-        update(&mut preview, Some(0), Some("first"));
+        update(&mut preview, Some("first"));
         assert_eq!(loads.recv_timeout(timeout).unwrap(), Path::new("first"));
-        update(&mut preview, Some(1), Some("skipped"));
-        update(&mut preview, Some(2), Some("latest"));
+        update(&mut preview, Some("skipped"));
+        update(&mut preview, Some("latest"));
         release.send(()).unwrap();
         assert_eq!(loads.recv_timeout(timeout).unwrap(), Path::new("latest"));
-        update(&mut preview, Some(2), Some("latest"));
+        update(&mut preview, Some("latest"));
         release.send(()).unwrap();
 
         let (sink, mut queue) = Player::new();
@@ -224,16 +217,59 @@ mod tests {
         let mut sink = Some(sink);
         let deadline = std::time::Instant::now() + timeout;
         while preview.sink.is_none() {
-            preview.update(Some(2), Some(Path::new("latest")), |path| {
+            preview.update(Some(Path::new("latest")), |path| {
                 assert_eq!(path, Path::new("latest"));
                 sink.take().unwrap()
             });
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(1));
         }
-        update(&mut preview, Some(2), Some("latest"));
+        update(&mut preview, Some("latest"));
         assert!(queue.next().is_some());
-        update(&mut preview, None, None);
+        update(&mut preview, Some("replacement"));
+        assert_eq!(
+            loads.recv_timeout(timeout).unwrap(),
+            Path::new("replacement")
+        );
+        assert!(queue.skip(512).take(1024).all(|sample| sample == 0.0));
+        update(&mut preview, None);
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn shared_preview_keeps_the_original_load_and_playback() {
+        use std::{sync::mpsc, time::Instant};
+
+        let (started, loads) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let timeout = Duration::from_secs(2);
+        let mut preview = SelectionPreview::new(move |path| {
+            started.send(path.to_path_buf()).unwrap();
+            wait.recv_timeout(timeout).ok()
+        })
+        .unwrap();
+        let path = Path::new("shared.wav");
+        let unexpected_play = |_| panic!("preview restarted");
+        preview.update(Some(path), unexpected_play);
+        assert_eq!(loads.recv_timeout(timeout).unwrap(), path);
+        preview.update(Some(path), unexpected_play);
+        release.send(()).unwrap();
+
+        let (sink, mut queue) = Player::new();
+        sink.append(rodio::source::SineWave::new(440.0).repeat_infinite());
+        let mut sink = Some(sink);
+        let deadline = Instant::now() + timeout;
+        while sink.is_some() {
+            preview.update(Some(path), |()| sink.take().unwrap());
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(queue.by_ref().take(1024).any(|sample| sample != 0.0));
+        preview.update(Some(path), unexpected_play);
+        assert!(queue.by_ref().take(1024).any(|sample| sample != 0.0));
+        assert_eq!(loads.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        preview.update(None, unexpected_play);
         assert!(queue.skip(512).take(1024).all(|sample| sample == 0.0));
     }
 

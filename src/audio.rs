@@ -1017,6 +1017,42 @@ mod tests {
     }
 
     #[test]
+    fn duration_classifies_bms_stops_using_eligible_visual_effects() {
+        let bank = duration_bank();
+        for (visual, trailing_stop, completion) in [
+            ("#0020B:80", None, 10500.0),
+            ("#ARGB01 255,1,2,3\n#002A1:01", None, 10500.0),
+            (
+                "#SWBGA01 100:500:11:0:255,0,0,0 01\n#002A5:01",
+                None,
+                10500.0,
+            ),
+            ("#002A1:01", Some(12500.0), 12500.0),
+            (
+                "#SWBGA01 100:500:17:0:255,0,0,0 01\n#002A5:01",
+                Some(10500.0),
+                10500.0,
+            ),
+            ("#0000B:80", Some(10500.0), 10500.0),
+        ] {
+            let source = format!("#BPM 120\n#00011:01\n#STOP01 384\n#00109:01\n{visual}\n");
+            let chart = crate::bms::load_bytes(
+                std::path::Path::new("chart.bms"),
+                source.as_bytes(),
+                0.0,
+                0,
+            )
+            .unwrap();
+            assert_eq!(chart.trailing_stop_completion_ms, trailing_stop, "{visual}");
+            assert_eq!(
+                bank.chart_duration_ms(&chart, false, false, 0.0),
+                completion,
+                "{visual}"
+            );
+        }
+    }
+
+    #[test]
     fn duration_reaches_trailing_bga_with_and_without_audio() {
         let mut bank = duration_bank();
         let dir = std::env::temp_dir().join(format!("tapline-trailing-bga-{}", std::process::id()));
@@ -2111,4 +2147,4 @@ where
 }
 
 #[cfg(test)]
-mod allocation_tests;
+pub(crate) mod allocation_tests;

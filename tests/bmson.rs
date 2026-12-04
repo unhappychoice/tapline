@@ -151,6 +151,44 @@ fn selector_discovers_bmson_metadata() {
 }
 
 #[test]
+fn selector_and_gameplay_accept_nullable_arrays() {
+    let mut data = base();
+    data["sound_channels"] = json!([{"name":"sound.wav","notes":[{"x":1,"y":480}]}]);
+
+    [
+        (json!({}), json!({}), 1000.0, ""),
+        (json!({"bpm_events":null}), json!({}), 1000.0, ""),
+        (json!({"stop_events":null}), json!({}), 1000.0, ""),
+        (json!({}), json!({"subartists":null}), 1000.0, ""),
+        (
+            json!({"bpm_events":[{"y":240,"bpm":240}], "stop_events":[{"y":240,"duration":120}]}),
+            json!({"subartists":["First","Second"]}),
+            875.0,
+            "First, Second",
+        ),
+    ]
+    .into_iter()
+    .for_each(|(timing, info, time_ms, subartist)| {
+        let mut data = data.clone();
+        data.as_object_mut()
+            .unwrap()
+            .extend(timing.as_object().unwrap().clone());
+        data["info"]
+            .as_object_mut()
+            .unwrap()
+            .extend(info.as_object().unwrap().clone());
+        with_chart_file(data, |path| {
+            let chart = bmson::load(path, 0.0).unwrap();
+            assert!((chart.notes[0].time_ms - time_ms).abs() < 1e-9);
+            assert_eq!(chart.subartist, subartist);
+            let entries = select::scan(path.parent().unwrap());
+            let entry = entries.iter().find(|entry| entry.path == path).unwrap();
+            assert_eq!(entry.subartist, subartist);
+        });
+    });
+}
+
+#[test]
 fn selector_and_gameplay_accept_signed_and_default_resolutions() {
     [
         (None, 1500.0, 1875.0),
@@ -216,6 +254,8 @@ fn stops_follow_notes_and_use_last_bpm_at_same_pulse() {
     assert_eq!(c.notes[1].end_ms, Some(2000.0));
     assert_eq!(c.sample_slices[&1].duration_ms, Some(500.0));
     assert_eq!(c.sample_slices[&2].start_ms, 1000.0);
+    assert_eq!(c.scroll_distance(2000.0, 1500.0), 250.0);
+    assert_eq!(c.scroll_distance(2000.0, 1750.0), 250.0);
 }
 
 #[test]
