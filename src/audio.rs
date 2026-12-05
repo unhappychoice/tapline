@@ -323,20 +323,7 @@ impl SampleBank {
                 .unwrap_or(fallback_end)
             })
             .reduce(f64::max);
-        let judgment_end = chart
-            .notes
-            .iter()
-            .map(|note| {
-                let end = note.end_ms.unwrap_or(note.time_ms);
-                end + crate::game::JudgmentWindows::for_scale(chart.judgment_scale(end)).miss_after
-            })
-            .chain(
-                chart
-                    .mines
-                    .iter()
-                    .map(|mine| mine.time_ms + crate::game::MINE_WINDOW),
-            )
-            .reduce(f64::max);
+        let judgment_end = crate::game::judgment_deadline_ms(chart);
         // Leave one frame after the strict miss boundary for judgment processing.
         let invisible_end = chart
             .invisible_notes
@@ -1017,6 +1004,42 @@ mod tests {
     }
 
     #[test]
+    fn duration_classifies_bms_stops_using_eligible_visual_effects() {
+        let bank = duration_bank();
+        for (visual, trailing_stop, completion) in [
+            ("#0020B:80", None, 10500.0),
+            ("#ARGB01 255,1,2,3\n#002A1:01", None, 10500.0),
+            (
+                "#SWBGA01 100:500:11:0:255,0,0,0 01\n#002A5:01",
+                None,
+                10500.0,
+            ),
+            ("#002A1:01", Some(12500.0), 12500.0),
+            (
+                "#SWBGA01 100:500:17:0:255,0,0,0 01\n#002A5:01",
+                Some(10500.0),
+                10500.0,
+            ),
+            ("#0000B:80", Some(10500.0), 10500.0),
+        ] {
+            let source = format!("#BPM 120\n#00011:01\n#STOP01 384\n#00109:01\n{visual}\n");
+            let chart = crate::bms::load_bytes(
+                std::path::Path::new("chart.bms"),
+                source.as_bytes(),
+                0.0,
+                0,
+            )
+            .unwrap();
+            assert_eq!(chart.trailing_stop_completion_ms, trailing_stop, "{visual}");
+            assert_eq!(
+                bank.chart_duration_ms(&chart, false, false, 0.0),
+                completion,
+                "{visual}"
+            );
+        }
+    }
+
+    #[test]
     fn duration_reaches_trailing_bga_with_and_without_audio() {
         let mut bank = duration_bank();
         let dir = std::env::temp_dir().join(format!("tapline-trailing-bga-{}", std::process::id()));
@@ -1245,18 +1268,50 @@ mod tests {
                 game.hit(0, 1000.0);
                 game.check_misses(5000.0 + delay);
                 assert_eq!(game.perfect, 1);
-                assert!(game.chart().notes[0].held_since.is_some());
+                assert!(game.note_state(0).held_since.is_some());
                 let mut now = 5000.0 + delay + 16.0;
                 while now < game.chart().duration_ms {
                     game.check_misses(now);
                     now += 16.0;
                 }
-                assert!(game.chart().notes[0].hit);
-                assert!(game.chart().notes[0].held_since.is_none());
+                assert!(game.note_state(0).hit);
+                assert!(game.note_state(0).held_since.is_none());
                 assert_eq!(game.perfect, 2);
                 assert_eq!(game.miss, 0);
             }
         }
+    }
+
+    #[test]
+    fn ln_mode_tail_deadline_skips_the_rank_scaled_wait() {
+        let bank = duration_bank_with_length(80);
+        let mut chart = Chart {
+            lane_count: 4,
+            def_exrank: Some(10000.0),
+            notes: vec![crate::chart::Note {
+                time_ms: 1000.0,
+                end_ms: Some(5000.0),
+                keysound: Some(1),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        chart.ln_mode = crate::chart::LnMode::Ln;
+        assert_eq!(bank.chart_duration_ms(&chart, false, false, 0.0), 5032.0);
+
+        for mode in [crate::chart::LnMode::Cn, crate::chart::LnMode::Hcn] {
+            chart.ln_mode = mode;
+            assert_eq!(bank.chart_duration_ms(&chart, false, false, 0.0), 21032.0);
+        }
+
+        chart.ln_mode = crate::chart::LnMode::Ln;
+        chart.duration_ms = bank.chart_duration_ms(&chart, false, false, 0.0);
+        let mut game = crate::game::Game::new(chart);
+        game.hit(0, 1000.0);
+        game.check_misses(5000.0);
+        assert!(game.note_state(0).hit);
+        assert_eq!(game.perfect, 2);
+        assert!(game.advance_completion(game.chart().duration_ms));
     }
 
     #[test]
@@ -1286,7 +1341,7 @@ mod tests {
             game.hit(0, 1000.0);
             game.check_misses(5496.0);
             assert_eq!(game.perfect, 2);
-            assert!(game.chart().notes[0].hit);
+            assert!(game.note_state(0).hit);
         }
         chart.notes[0].time_ms = 5000.0;
         chart.notes[0].end_ms = None;
@@ -2111,4 +2166,4 @@ where
 }
 
 #[cfg(test)]
-mod allocation_tests;
+pub(crate) mod allocation_tests;

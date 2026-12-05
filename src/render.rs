@@ -1,4 +1,4 @@
-use crate::chart::{difficulty_label, BgaLayer, TextEvent};
+use crate::chart::{difficulty_label, BgaLayer, Modifier, TextEvent};
 use crate::game::{Game, Judgment};
 use crossterm::{
     cursor, queue,
@@ -418,6 +418,11 @@ fn format_difficulty_badge(game: &Game) -> String {
     }
     parts.push(bpm);
     parts.push(format!("{}K", game.chart().lane_count));
+    match game.chart().modifier {
+        Modifier::Off => {}
+        Modifier::Random => parts.push("RANDOM".into()),
+        Modifier::Mirror => parts.push("MIRROR".into()),
+    }
     if !game.chart().genre.is_empty() {
         parts.push(crate::terminal_text::sanitize(&game.chart().genre));
     }
@@ -464,12 +469,15 @@ fn draw_song_text(
     Ok(())
 }
 
-fn format_gauge(game: &Game) -> String {
-    format_gauge_status(game, game.gauge.is_clear(), true)
+fn format_gauge(game: &Game, cols: u16) -> String {
+    format_gauge_to_width(game, game.gauge.is_clear(), cols)
 }
 
 fn format_result_gauge(game: &Game, cols: u16) -> String {
-    let clear = game.completed && game.gauge.is_clear();
+    format_gauge_to_width(game, game.completed && game.gauge.is_clear(), cols)
+}
+
+fn format_gauge_to_width(game: &Game, clear: bool, cols: u16) -> String {
     let full = format_gauge_status(game, clear, true);
     if full.len() <= usize::from(cols) {
         full
@@ -547,7 +555,7 @@ fn draw_gameplay_stats(
     }
 
     draw_judgment_counters(out, game, cols)?;
-    let gauge = format_gauge(game);
+    let gauge = format_gauge(game, cols);
     queue!(
         out,
         cursor::MoveTo(cols.saturating_sub(gauge.len() as u16) / 2, 4),
@@ -715,11 +723,8 @@ fn draw_notes_and_mines(
     }
 
     let mut bars = Vec::new();
-    for note in game.visible_notes(now_ms, layout.approach_distance) {
-        if note.hit {
-            continue;
-        }
-        let (offset, width, color) = note_style(game, note.lane, note.held_since.is_some());
+    for (note, state) in game.visible_notes(now_ms, layout.approach_distance) {
+        let (offset, width, color) = note_style(game, note.lane, state.held_since.is_some());
         let lx = x0 + 1 + note.lane as u16 * LANE_WIDTH + offset;
         match note.end_ms {
             None => {
@@ -1168,10 +1173,8 @@ mod tests {
             notes: vec![Note {
                 time_ms: 1000.0,
                 lane: 0,
-                hit: false,
                 keysound: None,
                 end_ms: None,
-                held_since: None,
             }],
             duration_ms: 30_000.0,
             lane_count,
@@ -1331,7 +1334,7 @@ mod tests {
             },
             TextEvent {
                 time_ms: 300.0,
-                text: String::new(),
+                text: "".into(),
             },
         ];
         assert_eq!(song_text_at(&[], 0.0), None);
@@ -1614,13 +1617,11 @@ mod tests {
                     time_ms: time,
                     lane: 2,
                     damage: 10,
-                    exploded: false,
                 },
                 Mine {
                     time_ms: 1500.0,
                     lane: 3,
                     damage: 10,
-                    exploded: false,
                 },
             ];
 
@@ -1653,7 +1654,7 @@ mod tests {
                 game.release(1, end);
                 game.hit(2, time);
                 assert_eq!((game.perfect, game.great, game.miss), (2, 1, 0));
-                assert!(game.chart().mines[0].exploded);
+                assert!(game.mine_exploded(0));
                 outcomes.push((game.score, game.max_combo, game.gauge.value()));
             }
             assert!(outcomes.windows(2).all(|pair| pair[0] == pair[1]));
@@ -1685,7 +1686,7 @@ mod tests {
             }];
             let game = Game::new(chart);
             let layout = PlayLayout::compute(80, 24, 4).unwrap();
-            let note = game.visible_notes(0.0, APPROACH_MS).next().unwrap();
+            let (note, _) = game.visible_notes(0.0, APPROACH_MS).next().unwrap();
             let range = long_note_scroll_range(
                 &game.scroll.frame(game.chart(), 0.0),
                 note.time_ms,
@@ -1735,6 +1736,49 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn bmson_stop_freezes_note_row_without_delaying_judgment() {
+        let chart = crate::bmson::load_bytes(
+            std::path::Path::new("stop.bmson"),
+            br#"{
+                "version": "1.0.0",
+                "info": {"title": "Stop", "artist": "Test", "init_bpm": 120, "resolution": 240},
+                "stop_events": [{"y": 240, "duration": 480}],
+                "sound_channels": [
+                    {"name": "test.wav", "notes": [
+                        {"x": 1, "y": 240}, {"x": 2, "y": 360, "c": true}
+                    ]},
+                    {"name": "bgm.wav", "notes": [{"x": 0, "y": 360}]}
+                ]
+            }"#,
+            0.0,
+        )
+        .unwrap();
+        assert!((chart.notes[0].time_ms - 500.0).abs() < 1e-9);
+        let upcoming = chart.notes[1].time_ms;
+        assert!((upcoming - 1750.0).abs() < 1e-9);
+        assert_eq!(chart.bgm[0].time_ms, upcoming);
+        assert!((chart.sample_slices[&0].duration_ms.unwrap() - 1250.0).abs() < 1e-9);
+
+        let layout = PlayLayout::compute(80, 24, chart.lane_count).unwrap();
+        let mut game = Game::new(chart);
+        let row = |now| {
+            let (note, _) = game
+                .visible_notes(now, layout.approach_distance)
+                .find(|(note, _)| note.lane == 1)
+                .unwrap();
+            let scroll = game.scroll.frame(game.chart(), now);
+            note_screen_y(scroll.distance(note.time_ms), &layout).unwrap()
+        };
+        assert_eq!(row(500.0), row(1000.0));
+        assert_eq!(row(500.0), row(1500.0));
+        assert!(row(1600.0) > row(1500.0));
+
+        assert_eq!(game.hit(0, 500.0), Some(0));
+        assert_eq!(game.hit(1, 1750.0), Some(1));
+        assert_eq!(game.perfect, 2);
     }
 
     #[test]
@@ -1798,14 +1842,34 @@ mod tests {
         chart.total = Some(60.0);
         let mut game = Game::new(chart);
         assert_eq!(
-            format_gauge(&game),
+            format_gauge(&game, 44),
             "NORMAL [====----------------]  20.0%  FAILED"
         );
         game.hit(0, 1000.0);
         assert_eq!(
-            format_gauge(&game),
+            format_gauge(&game, 44),
             "NORMAL [================----]  80.0%  CLEAR "
         );
+    }
+
+    #[test]
+    fn gameplay_gauge_fits_the_minimum_four_lane_terminal() {
+        let mut chart = base_chart(4);
+        chart.total = Some(60.0);
+        let mut game = Game::new(chart);
+        let bank = image_bank(&[]);
+        let render = |game: &Game, now_ms| {
+            let mut screen = crate::screen::Screen::new();
+            screen.resize(29, 13);
+            draw_gameplay_stats(&mut screen, game, &bank, 29, now_ms).unwrap();
+            let mut out = Vec::new();
+            screen.present(&mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+
+        assert!(render(&game, 0.0).contains("NORMAL  20.0%  FAILED"));
+        game.hit(0, 1000.0);
+        assert!(render(&game, 1000.0).contains("NORMAL  80.0%  CLEAR"));
     }
 
     #[test]
@@ -1825,7 +1889,7 @@ mod tests {
         chart.total = Some(59.99);
         let mut game = Game::new(chart);
         game.hit(0, 1000.0);
-        assert!(format_gauge(&game).contains("79.9%  FAILED"));
+        assert!(format_gauge(&game, 80).contains("79.9%  FAILED"));
     }
 
     #[test]
@@ -1927,17 +1991,23 @@ mod tests {
                 game.hit(2, now);
             }
             game.check_misses(now);
-            let geometry = |note: &Note| {
-                if note.hit {
+            let geometry = |(note, state): (&Note, crate::game::NoteState)| {
+                if state.hit {
                     return None;
                 }
                 let range = match note.end_ms {
                     Some(end) => long_note_screen_range(note.time_ms - now, end - now, &layout),
                     None => note_screen_y(note.time_ms - now, &layout).map(|y| (y, y)),
                 }?;
-                Some((note.lane, range, note.held_since.is_some()))
+                Some((note.lane, range, state.held_since.is_some()))
             };
-            let expected: Vec<_> = game.chart().notes.iter().filter_map(geometry).collect();
+            let expected: Vec<_> = game
+                .chart()
+                .notes
+                .iter()
+                .zip(game.note_states().iter().copied())
+                .filter_map(geometry)
+                .collect();
             let actual: Vec<_> = game
                 .visible_notes(now, APPROACH_MS)
                 .filter_map(geometry)
@@ -1997,8 +2067,8 @@ mod tests {
             for now in [0.0, 500.0, 1060.0, 2000.0, 3500.0, 4000.0, 5900.0, 6200.0] {
                 game.check_misses(now);
                 let scroll = game.scroll.frame(game.chart(), now);
-                let geometry = |note: &Note| {
-                    if note.hit {
+                let geometry = |(note, state): (&Note, crate::game::NoteState)| {
+                    if state.hit {
                         return None;
                     }
                     let span = match note.end_ms {
@@ -2011,10 +2081,16 @@ mod tests {
                         note.time_ms,
                         note.lane,
                         note_bar(span),
-                        note.held_since.is_some(),
+                        state.held_since.is_some(),
                     ))
                 };
-                let expected: Vec<_> = game.chart().notes.iter().filter_map(geometry).collect();
+                let expected: Vec<_> = game
+                    .chart()
+                    .notes
+                    .iter()
+                    .zip(game.note_states().iter().copied())
+                    .filter_map(geometry)
+                    .collect();
                 let actual: Vec<_> = game
                     .visible_notes(now, APPROACH_MS)
                     .filter_map(geometry)
@@ -2339,6 +2415,29 @@ mod tests {
         chart.bpm = 200.0;
         let g = Game::new(chart);
         assert_eq!(format_difficulty_badge(&g), "BPM 200  ·  7K");
+    }
+
+    #[test]
+    fn format_difficulty_badge_surfaces_the_active_modifier() {
+        let mut chart = base_chart(4);
+        chart.difficulty = None;
+        chart.playlevel = None;
+        chart.apply_modifier(Modifier::Random, 0);
+        let g = Game::new(chart);
+        assert_eq!(format_difficulty_badge(&g), "BPM 140  ·  4K  ·  RANDOM");
+
+        let mut chart = base_chart(4);
+        chart.difficulty = None;
+        chart.playlevel = None;
+        chart.apply_modifier(Modifier::Mirror, 0);
+        let g = Game::new(chart);
+        assert_eq!(format_difficulty_badge(&g), "BPM 140  ·  4K  ·  MIRROR");
+    }
+
+    #[test]
+    fn format_difficulty_badge_omits_the_modifier_when_off() {
+        let chart = base_chart(4);
+        assert!(!format_difficulty_badge(&Game::new(chart)).contains("RANDOM"));
     }
 
     #[test]

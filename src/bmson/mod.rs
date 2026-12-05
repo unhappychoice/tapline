@@ -42,6 +42,7 @@ pub(crate) fn load_bytes(path: &Path, bytes: &[u8], lead_in_ms: f64) -> Result<C
         subartist: meta.subartist,
         genre: meta.genre,
         bpm: meta.bpm,
+        lead_in_ms,
         gauge_recovery_multiplier: data.info.total.unwrap_or(100.0).abs() / 100.0,
         stagefile: data.info.eyecatch_image.clone().unwrap_or_default(),
         banner: meta.banner,
@@ -54,6 +55,7 @@ pub(crate) fn load_bytes(path: &Path, bytes: &[u8], lead_in_ms: f64) -> Result<C
         lane_count: meta.lane_count,
         keys: Lane::bindings(&lanes),
         lanes,
+        scroll: timeline.scroll_events(),
         bga_extensions: Extensions {
             overlay_transparency: OverlayTransparency::ImageAlpha,
             ..Extensions::default()

@@ -1,12 +1,12 @@
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 #[derive(Deserialize)]
 pub struct Bmson {
     pub version: String,
     pub info: Info,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_empty")]
     pub bpm_events: Vec<Bpm>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_empty")]
     pub stop_events: Vec<Stop>,
     pub sound_channels: Vec<SoundChannel>,
     #[serde(default)]
@@ -19,7 +19,7 @@ pub struct Info {
     #[serde(default)]
     pub subtitle: String,
     pub artist: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_empty")]
     pub subartists: Vec<String>,
     #[serde(default)]
     pub genre: String,
@@ -82,4 +82,10 @@ pub struct Image {
 pub struct ImageEvent {
     pub y: u32,
     pub id: u32,
+}
+
+fn null_to_empty<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error> {
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }

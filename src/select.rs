@@ -17,9 +17,10 @@ use std::io::{Stdout, Write};
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const ROW_LEFT: u16 = 2;
+const LIST_TOP: u16 = 5;
 const MIN_DETAIL_ROWS: u16 = 16;
 const BANNER_HEIGHT: u16 = 4;
 
@@ -50,14 +51,25 @@ pub struct SelectorState {
     pub(crate) reopening_selector: bool,
     query: String,
     lanes: Option<usize>,
+    /// `None` shows every clear status; `Some(true)`/`Some(false)` restrict
+    /// to cleared / not-yet-cleared (including unplayed) charts.
+    clear_filter: Option<bool>,
+    /// Per-chart clear status aligned by index with the `charts` slice, as
+    /// loaded from the records store. Empty when records are unavailable,
+    /// in which case the clear filter has no effect.
+    clears: Vec<Option<bool>>,
     editing: bool,
     cursor: usize,
     scroll: usize,
     indices: Vec<usize>,
     /// Case-folded title/subtitle/artist for each chart, keyed by index into
-    /// the `charts` slice passed to `refresh`. Invalidated on each scan and
-    /// reused across search keystrokes within the same collection.
+    /// the current visit's chart slice. Invalidated on each visit or scan and
+    /// reused across search keystrokes.
     case_folded_cache: Vec<(String, String, String)>,
+    /// The results store this selector run already loaded to show progress,
+    /// kept so the next completed attempt can merge and save into it
+    /// directly instead of rereading and reparsing the whole file.
+    records: Option<crate::results::Store>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -74,6 +86,12 @@ impl SelectorState {
         self.discovery.scan(root, &crate::bms::random_seed)
     }
 
+    /// Returns the results store loaded for this selector run, if any, so a
+    /// completed attempt can reuse it when saving instead of reloading the file.
+    pub fn records_mut(&mut self) -> Option<&mut crate::results::Store> {
+        self.records.as_mut()
+    }
+
     pub fn refresh_changed_chart(&mut self, path: &Path) {
         self.discovery.invalidate(path);
         self.reopen();
@@ -81,6 +99,10 @@ impl SelectorState {
 
     pub fn reopen(&mut self) {
         self.reopening_selector = true;
+    }
+
+    fn set_clears(&mut self, clears: Vec<Option<bool>>) {
+        self.clears = clears;
     }
 
     fn refresh(&mut self, charts: &[ChartEntry]) {
@@ -101,12 +123,17 @@ impl SelectorState {
             .iter()
             .enumerate()
             .filter(|(i, chart)| {
-                self.lanes.is_none_or(|lanes| chart.lane_count == lanes) && {
-                    let (title, subtitle, artist) = &self.case_folded_cache[*i];
-                    [title, subtitle, artist]
-                        .iter()
-                        .any(|text| text.contains(&query))
-                }
+                self.lanes.is_none_or(|lanes| chart.lane_count == lanes)
+                    && self.clear_filter.is_none_or(|wanted| {
+                        self.clears.len() != charts.len()
+                            || wanted == (self.clears[*i] == Some(true))
+                    })
+                    && {
+                        let (title, subtitle, artist) = &self.case_folded_cache[*i];
+                        [title, subtitle, artist]
+                            .iter()
+                            .any(|text| text.contains(&query))
+                    }
             })
             .map(|(i, _)| i)
             .collect();
@@ -122,7 +149,7 @@ impl SelectorState {
         match (key.kind, key.code, self.editing) {
             (KeyEventKind::Release, _, _) => return SelectorAction::None,
             (KeyEventKind::Repeat, KeyCode::Enter | KeyCode::Esc, true)
-            | (KeyEventKind::Repeat, KeyCode::Char('/' | 'l' | 'c'), false) => {
+            | (KeyEventKind::Repeat, KeyCode::Char('/' | 'l' | 'c' | 'v'), false) => {
                 return SelectorAction::None;
             }
             (KeyEventKind::Press, KeyCode::Esc | KeyCode::Char('q' | 'Q'), false) => {
@@ -148,12 +175,13 @@ impl SelectorState {
         before != self.visible_state()
     }
 
-    fn visible_state(&self) -> (usize, usize, Option<usize>, bool, usize) {
+    fn visible_state(&self) -> (usize, usize, Option<usize>, Option<bool>, bool, usize) {
         // Key edits only append, remove, or clear query characters.
         (
             self.cursor,
             self.scroll,
             self.lanes,
+            self.clear_filter,
             self.editing,
             self.query.len(),
         )
@@ -162,7 +190,10 @@ impl SelectorState {
     fn apply_key(&mut self, key: KeyCode, charts: &[ChartEntry]) {
         if self.editing {
             match key {
-                KeyCode::Esc | KeyCode::Enter => self.editing = false,
+                KeyCode::Esc | KeyCode::Enter => {
+                    self.editing = false;
+                    return;
+                }
                 KeyCode::Backspace => {
                     self.query.pop();
                 }
@@ -187,9 +218,19 @@ impl SelectorState {
                 self.cursor = 0;
                 self.scroll = 0;
             }
+            KeyCode::Char('v') => {
+                self.clear_filter = match self.clear_filter {
+                    None => Some(true),
+                    Some(true) => Some(false),
+                    Some(false) => None,
+                };
+                self.cursor = 0;
+                self.scroll = 0;
+            }
             KeyCode::Char('c') => {
                 self.query.clear();
                 self.lanes = None;
+                self.clear_filter = None;
             }
             KeyCode::Up | KeyCode::Char('k') => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => self.cursor = (self.cursor + 1).min(last),
@@ -199,7 +240,7 @@ impl SelectorState {
             KeyCode::PageDown => self.cursor = (self.cursor + 10).min(last),
             _ => return,
         }
-        if matches!(key, KeyCode::Char('l' | 'c')) {
+        if matches!(key, KeyCode::Char('l' | 'c' | 'v')) {
             self.refresh(charts);
         }
     }
@@ -220,9 +261,9 @@ pub fn run_with_state(
         return Ok(None);
     }
     let records_path = crate::results::data_path();
-    let progress = load_progress(charts, records_path.as_deref());
-    state.editing = false;
-    state.refresh(charts);
+    let (progress, store) = load_progress(charts, records_path.as_deref());
+    state.set_clears(load_clears(charts, store.as_ref()));
+    state.records = store;
     let audio = crate::audio::preview_output(!no_audio);
     let mut preview = audio
         .as_ref()
@@ -239,9 +280,9 @@ pub fn run_with_state(
             }
             Ok(None)
         },
-        |selected, path| {
+        |path| {
             if let Some((preview, audio)) = preview.as_mut().zip(audio.as_ref()) {
-                preview.update(selected, path, |source| crate::preview::play(audio, source));
+                preview.update(path, |source| crate::preview::play(audio, source));
             }
         },
     )
@@ -254,25 +295,33 @@ fn run_loop(
     progress: &[String],
     mut size: impl FnMut() -> std::io::Result<(u16, u16)>,
     mut input: impl FnMut() -> std::io::Result<Option<Event>>,
-    mut preview: impl FnMut(Option<usize>, Option<&Path>),
+    mut preview: impl FnMut(Option<&Path>),
 ) -> Result<Option<ChartEntry>> {
+    state.editing = false;
+    state.case_folded_cache.clear();
+    state.refresh(charts);
     let mut frame = SelectorFrame::default();
     loop {
-        let selected = state.selected();
-        preview(
-            selected,
-            selected.and_then(|i| charts[i].preview.as_deref()),
-        );
-        frame.draw_if_changed(out, charts, state, progress, size()?)?;
+        preview(state.selected().and_then(|i| charts[i].preview.as_deref()));
+        let frame_size = size()?;
+        frame.draw_if_changed(out, charts, state, progress, frame_size)?;
         let Some(input) = input()? else {
             continue;
         };
         match input {
             Event::Resize(..) => frame.invalidate(),
+            Event::Key(key)
+                if list_rows(frame_size.1).is_empty()
+                    && !state.editing
+                    && !matches!(key.code, KeyCode::Esc | KeyCode::Char('q' | 'Q')) => {}
             Event::Key(key) => match state.handle_key(key, charts) {
                 SelectorAction::None => {}
                 SelectorAction::Redraw => frame.invalidate(),
-                SelectorAction::Play(i) => return Ok(Some(charts[i].clone())),
+                SelectorAction::Play(i) => {
+                    if !list_rows(size()?.1).is_empty() {
+                        return Ok(Some(charts[i].clone()));
+                    }
+                }
                 SelectorAction::Quit => return Ok(None),
             },
             _ => {}
@@ -280,13 +329,27 @@ fn run_loop(
     }
 }
 
-fn load_progress(charts: &[ChartEntry], records_path: Option<&Path>) -> Vec<String> {
+fn load_progress(
+    charts: &[ChartEntry],
+    records_path: Option<&Path>,
+) -> (Vec<String>, Option<crate::results::Store>) {
     let Some(store) = records_path.and_then(|path| crate::results::Store::load(path).ok()) else {
-        return vec!["[RECORDS UNAVAILABLE]".into(); charts.len()];
+        return (vec!["[RECORDS UNAVAILABLE]".into(); charts.len()], None);
+    };
+    let progress = charts
+        .iter()
+        .map(|chart| format_progress(store.get(&chart.identity)))
+        .collect();
+    (progress, Some(store))
+}
+
+fn load_clears(charts: &[ChartEntry], store: Option<&crate::results::Store>) -> Vec<Option<bool>> {
+    let Some(store) = store else {
+        return Vec::new();
     };
     charts
         .iter()
-        .map(|chart| format_progress(store.get(&chart.identity)))
+        .map(|chart| store.get(&chart.identity).map(|record| record.best.clear))
         .collect()
 }
 
@@ -332,6 +395,15 @@ fn chart_banner(chart: &ChartMeta, width: u16) -> Option<Rc<RgbaImage>> {
     artwork::thumbnail(dir, &chart.banner, (width, BANNER_HEIGHT))
 }
 
+fn list_rows(rows: u16) -> std::ops::Range<u16> {
+    let detail_rows = if rows >= MIN_DETAIL_ROWS {
+        BANNER_HEIGHT + 2
+    } else {
+        0
+    };
+    LIST_TOP..rows.saturating_sub(2 + detail_rows)
+}
+
 fn draw_frame(
     out: &mut impl Write,
     charts: &[ChartEntry],
@@ -341,12 +413,28 @@ fn draw_frame(
     banner: Option<&RgbaImage>,
 ) -> Result<()> {
     let cursor_i = state.cursor;
-    let scroll = &mut state.scroll;
     queue!(
         out,
         terminal::BeginSynchronizedUpdate,
         terminal::Clear(terminal::ClearType::All)
     )?;
+
+    let list = list_rows(rows);
+    if list.is_empty() {
+        let notice = if state.editing {
+            "Resize terminal to show charts. Esc / Enter finish search"
+        } else {
+            "Resize terminal to show charts. Esc quit"
+        };
+        queue!(
+            out,
+            cursor::MoveTo(0, rows.saturating_sub(1) / 2),
+            Print(clip_to_width(notice, cols as usize)),
+            terminal::EndSynchronizedUpdate
+        )?;
+        out.flush()?;
+        return Ok(());
+    }
 
     let title = "T A P L I N E";
     queue!(
@@ -368,36 +456,11 @@ fn draw_frame(
         ResetColor
     )?;
 
-    let status = format!(
-        "{} / {} matches | Lanes: {} | {}Query: {}",
-        state.indices.len(),
-        charts.len(),
-        state
-            .lanes
-            .map(|n| format!("{n}K"))
-            .unwrap_or_else(|| "all".into()),
-        if state.editing { "/ editing | " } else { "" },
-        crate::terminal_text::sanitize(&state.query),
-    );
     let row_width = cols.saturating_sub(ROW_LEFT) as usize;
-    queue!(
-        out,
-        cursor::MoveTo(ROW_LEFT, 3),
-        Print(clip_to_width(&status, row_width))
-    )?;
-    let list_top = 5u16;
-    let detail_rows = if rows >= MIN_DETAIL_ROWS {
-        BANNER_HEIGHT + 2
-    } else {
-        0
-    };
-    let list_bottom = rows.saturating_sub(2 + detail_rows);
-    let view_rows = list_bottom.saturating_sub(list_top) as usize;
-    if view_rows == 0 {
-        queue!(out, terminal::EndSynchronizedUpdate)?;
-        out.flush()?;
-        return Ok(());
-    }
+    draw_filter_status(out, charts.len(), state, row_width)?;
+    let list_bottom = list.end;
+    let view_rows = list.len();
+    let scroll = &mut state.scroll;
 
     if cursor_i < *scroll {
         *scroll = cursor_i;
@@ -406,14 +469,13 @@ fn draw_frame(
         *scroll = cursor_i + 1 - view_rows;
     }
 
-    for row in 0..view_rows {
+    for (row, y) in list.enumerate() {
         let i = *scroll + row;
         if i >= state.indices.len() {
             break;
         }
         let m = &charts[state.indices[i]];
         let selected = i == cursor_i;
-        let y = list_top + row as u16;
         let arrow = if selected { "▸ " } else { "  " };
         let text = format!(
             "{} {}",
@@ -435,12 +497,20 @@ fn draw_frame(
     }
 
     if state.indices.is_empty() {
+        let notice = "No matching charts. Edit / search or press c to clear filters.";
+        let notice = if state.editing {
+            "No matches. Enter/Esc, then c clears."
+        } else if notice.width() > row_width {
+            "No matches. Press c to clear filters."
+        } else {
+            notice
+        };
         queue!(
             out,
-            cursor::MoveTo(2, list_top),
-            Print("No matching charts. Edit / search or press c to clear.")
+            cursor::MoveTo(ROW_LEFT, LIST_TOP),
+            Print(clip_to_width(notice, row_width))
         )?;
-    } else if detail_rows > 0 {
+    } else if rows >= MIN_DETAIL_ROWS {
         draw_details(
             out,
             &charts[state.indices[cursor_i]],
@@ -453,12 +523,13 @@ fn draw_frame(
     let hint = if state.editing {
         "Type to search  Backspace delete  Enter / Esc finish editing"
     } else {
-        "↑↓ move  / search  l lanes  c clear  Enter play  Esc quit"
+        "↑↓ move  / search  l lanes  v clear status  c clear  Enter play  Esc quit"
     };
+    let hint = clip_to_width(hint, usize::from(cols));
     queue!(
         out,
         cursor::MoveTo(
-            cols.saturating_sub(hint.chars().count() as u16) / 2,
+            cols.saturating_sub(hint.width() as u16) / 2,
             rows.saturating_sub(1)
         ),
         SetForegroundColor(Color::DarkGrey),
@@ -468,6 +539,48 @@ fn draw_frame(
 
     queue!(out, terminal::EndSynchronizedUpdate)?;
     out.flush()?;
+    Ok(())
+}
+
+fn draw_filter_status(
+    out: &mut impl Write,
+    chart_count: usize,
+    state: &SelectorState,
+    row_width: usize,
+) -> Result<()> {
+    let matches = state.indices.len();
+    let lanes = state
+        .lanes
+        .map_or_else(|| "all".into(), |n| format!("{n}K"));
+    let clear = match state.clear_filter {
+        None => "all",
+        Some(true) => "cleared",
+        Some(false) => "uncleared",
+    };
+    let editing = if state.editing { "/ editing | " } else { "" };
+    let query = crate::terminal_text::sanitize(&state.query);
+    let search = format!("{editing}Query: {query}");
+    let filters = format!("{matches} / {chart_count} matches | Lanes: {lanes} | Clear: {clear}");
+    if filters.width() + 3 + search.width() <= row_width {
+        queue!(
+            out,
+            cursor::MoveTo(ROW_LEFT, 3),
+            Print(format!("{filters} | {search}"))
+        )?;
+        return Ok(());
+    }
+    let filters = if filters.width() > row_width {
+        format!("{matches} / {chart_count} | Lanes: {lanes} | Clear: {clear}")
+    } else {
+        filters
+    };
+    queue!(
+        out,
+        cursor::MoveTo(ROW_LEFT, 3),
+        Print(clip_to_width(&filters, row_width)),
+        cursor::MoveTo(ROW_LEFT, 4),
+        Print(clip_to_width(&search, row_width))
+    )?;
     Ok(())
 }
 
@@ -573,6 +686,187 @@ mod tests {
         KeyEvent::new_with_kind(code, event::KeyModifiers::NONE, kind)
     }
 
+    fn visit(
+        state: &mut SelectorState,
+        charts: &[ChartEntry],
+        keys: impl IntoIterator<Item = KeyCode>,
+    ) -> Option<ChartEntry> {
+        let mut keys = keys.into_iter();
+        run_loop(
+            &mut Vec::new(),
+            charts,
+            state,
+            &vec!["[UNPLAYED]".into(); charts.len()],
+            || Ok((100, 12)),
+            || {
+                Ok(Some(Event::Key(key_event(
+                    keys.next().unwrap(),
+                    KeyEventKind::Press,
+                ))))
+            },
+            |_| {},
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn selector_visits_search_current_metadata_after_same_length_replacement() {
+        let mut old = meta("Alpha");
+        old.meta.subtitle = "Acoustic".into();
+        old.meta.artist = "Original".into();
+        let mut new = meta("Beta");
+        new.meta.subtitle = "Remix".into();
+        new.meta.artist = "Updated".into();
+        let mut state = SelectorState::default();
+        assert!(visit(&mut state, &[old], [KeyCode::Esc]).is_none());
+
+        let charts = [new];
+        for (query, expected) in [
+            ("alpha", None),
+            ("acoustic", None),
+            ("original", None),
+            ("BETA", Some("Beta")),
+            ("REMIX", Some("Beta")),
+            ("UPDATED", Some("Beta")),
+        ] {
+            let keys = [KeyCode::Char('c'), KeyCode::Char('/')]
+                .into_iter()
+                .chain(query.chars().map(KeyCode::Char))
+                .chain([KeyCode::Enter, KeyCode::Enter, KeyCode::Esc]);
+            let selected = visit(&mut state, &charts, keys);
+            assert_eq!(
+                selected.as_ref().map(|chart| chart.title.as_str()),
+                expected,
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn selector_visits_keep_search_matches_aligned_with_reordered_charts() {
+        let mut charts = [meta("Alpha"), meta("Beta")];
+        let mut state = SelectorState {
+            query: "alpha".into(),
+            ..Default::default()
+        };
+        assert!(visit(&mut state, &charts, [KeyCode::Esc]).is_none());
+        charts.swap(0, 1);
+
+        let selected = visit(&mut state, &charts, [KeyCode::Enter, KeyCode::Esc]).unwrap();
+        assert_eq!(selected.path, charts[1].path);
+    }
+
+    #[test]
+    fn hidden_list_blocks_selection_until_resize_redraws_it() {
+        use std::cell::Cell;
+
+        let charts = [meta("Alpha"), meta("Beta")];
+        let mut state = SelectorState::default();
+        state.refresh(&charts);
+        state.key(KeyCode::Down, &charts);
+        let mut out = Vec::new();
+        let rows = Cell::new(8);
+        let press = |code| Event::Key(key_event(code, KeyEventKind::Press));
+        let mut inputs = [
+            (7, press(KeyCode::Enter)),
+            (7, press(KeyCode::Up)),
+            (7, press(KeyCode::Enter)),
+            (8, Event::Resize(80, 8)),
+            (8, press(KeyCode::Enter)),
+        ]
+        .into_iter();
+        let selected = run_loop(
+            &mut out,
+            &charts,
+            &mut state,
+            &["[UNPLAYED]".into(), "[UNPLAYED]".into()],
+            || Ok((80, rows.get())),
+            || {
+                let (height, input) = inputs.next().unwrap();
+                rows.set(height);
+                Ok(Some(input))
+            },
+            |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert!(inputs.next().is_none());
+        assert_eq!(selected.title, "Beta");
+        let output = String::from_utf8(out).unwrap();
+        let (_, after_notice) = output
+            .split_once("Resize terminal to show charts. Esc quit")
+            .unwrap();
+        let (hidden, resized) = after_notice.split_once("T A P L I N E").unwrap();
+        assert!(!hidden.contains('▸'));
+        assert!(resized.contains("▸ [5K NORMAL Lv3 BPM140]  Beta"));
+    }
+
+    #[test]
+    fn search_editing_controls_work_after_the_list_is_hidden() {
+        use std::cell::Cell;
+
+        let charts = [meta("Aqq"), meta("Beta")];
+        for finish in [KeyCode::Esc, KeyCode::Enter] {
+            let mut state = SelectorState::default();
+            let rows = Cell::new(8);
+            let press = |code| Event::Key(key_event(code, KeyEventKind::Press));
+            let mut inputs = [
+                press(KeyCode::Char('/')),
+                press(KeyCode::Char('A')),
+                Event::Resize(80, 7),
+                press(KeyCode::Char('q')),
+                press(KeyCode::Char('Q')),
+                press(finish),
+                press(KeyCode::Enter),
+                Event::Resize(80, 8),
+                press(KeyCode::Enter),
+            ]
+            .into_iter();
+            let selected = run_loop(
+                &mut Vec::new(),
+                &charts,
+                &mut state,
+                &["[UNPLAYED]".into(), "[UNPLAYED]".into()],
+                || Ok((80, rows.get())),
+                || {
+                    let input = inputs.next().unwrap();
+                    if let Event::Resize(_, height) = input {
+                        rows.set(height);
+                    }
+                    Ok(Some(input))
+                },
+                |_| {},
+            )
+            .unwrap()
+            .unwrap();
+            assert!(inputs.next().is_none());
+            assert!(!state.editing);
+            assert_eq!(state.query, "AqQ");
+            assert_eq!(selected.title, "Aqq");
+        }
+    }
+
+    #[test]
+    fn escape_quits_with_the_list_hidden_or_visible() {
+        let charts = [meta("Alpha"), meta("Beta")];
+        for rows in [7, 8] {
+            let mut state = SelectorState::default();
+            state.refresh(&charts);
+            let mut input = Some(Event::Key(key_event(KeyCode::Esc, KeyEventKind::Press)));
+            let selected = run_loop(
+                &mut Vec::new(),
+                &charts,
+                &mut state,
+                &["[UNPLAYED]".into(), "[UNPLAYED]".into()],
+                || Ok((80, rows)),
+                || Ok(Some(input.take().unwrap())),
+                |_| {},
+            )
+            .unwrap();
+            assert!(selected.is_none());
+        }
+    }
+
     #[test]
     fn blocked_preview_allows_redraw_navigation_empty_results_and_quit() {
         use std::sync::mpsc;
@@ -598,7 +892,6 @@ mod tests {
         charts[0].meta.preview = Some("alpha.wav".into());
         charts[1].meta.preview = Some("beta.wav".into());
         let mut state = SelectorState::default();
-        state.refresh(&charts);
         let mut out = Vec::new();
         let mut keys = [
             KeyCode::Down,
@@ -630,8 +923,8 @@ mod tests {
                 }
                 Ok(Some(Event::Key(key_event(code, KeyEventKind::Press))))
             },
-            move |selected, path| {
-                preview.update(selected, path, |_| panic!("stale preview played"));
+            move |path| {
+                preview.update(path, |_| panic!("stale preview played"));
             },
         )
         .unwrap();
@@ -646,6 +939,38 @@ mod tests {
             loads.recv_timeout(TIMEOUT),
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
+    }
+
+    #[test]
+    fn closing_unchanged_search_preserves_selection_and_scroll() {
+        let charts = [meta("Alpha"), meta("Beta")];
+        for finish in [KeyCode::Esc, KeyCode::Enter] {
+            let mut state = SelectorState {
+                query: "a".into(),
+                cursor: 1,
+                scroll: 1,
+                ..Default::default()
+            };
+            state.refresh(&charts);
+            let press = |code| key_event(code, KeyEventKind::Press);
+
+            assert_eq!(
+                state.handle_key(press(KeyCode::Char('/')), &charts),
+                SelectorAction::Redraw
+            );
+            assert!(state.editing);
+            assert_eq!(
+                state.handle_key(press(finish), &charts),
+                SelectorAction::Redraw
+            );
+            assert!(!state.editing);
+            assert_eq!(state.query, "a");
+            assert_eq!(state.scroll, 1);
+            assert_eq!(
+                state.handle_key(press(KeyCode::Enter), &charts),
+                SelectorAction::Play(1)
+            );
+        }
     }
 
     #[test]
@@ -667,6 +992,39 @@ mod tests {
         assert_eq!(state.handle_key(repeat, &charts), SelectorAction::None);
         assert_eq!(state.handle_key(repeat, &charts), SelectorAction::None);
         assert_eq!(state.handle_key(press, &charts), SelectorAction::Play(0));
+    }
+
+    #[test]
+    fn selector_caches_the_loaded_store_for_a_completed_attempts_save() {
+        let dir = tempdir();
+        let path = dir.join("results.json");
+        let chart = meta("Alpha");
+        let (progress, store) = load_progress(std::slice::from_ref(&chart), Some(&path));
+        assert_eq!(progress, ["[UNPLAYED]"]);
+        let mut state = SelectorState {
+            records: store,
+            ..Default::default()
+        };
+        let store = state
+            .records_mut()
+            .expect("selector should cache the store it loaded");
+        let mut game = crate::game::Game::new(crate::chart::built_in(120.0, 0.0));
+        game.completed = true;
+        game.score = 100;
+        assert!(
+            crate::results::update_cached(store, &path, &chart.identity, &game, false)
+                .unwrap()
+                .is_none()
+        );
+        let best_score = state
+            .records_mut()
+            .unwrap()
+            .get(&chart.identity)
+            .unwrap()
+            .best
+            .score;
+        assert_eq!(best_score, 100);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -714,7 +1072,7 @@ mod tests {
 
     #[test]
     fn status_and_comment_clip_wide_text_at_the_terminal_edge() {
-        let status_prefix = "1 / 1 matches | Lanes: all | Query: ";
+        let status_prefix = "Query: ";
         let query_cells = 78 - status_prefix.len();
         let fitting_query = format!(
             "{}{}",
@@ -844,6 +1202,85 @@ mod tests {
     }
 
     #[test]
+    fn selector_hint_fits_the_bottom_row_at_sixty_columns() {
+        let charts = vec![meta("Alpha")];
+        let mut state = SelectorState::default();
+        state.refresh(&charts);
+        let mut out = Vec::new();
+        draw_frame(
+            &mut out,
+            &charts,
+            &mut state,
+            &["[UNPLAYED]".into()],
+            (60, 12),
+            None,
+        )
+        .unwrap();
+
+        let mut expected = Vec::new();
+        queue!(
+            expected,
+            cursor::MoveTo(0, 11),
+            SetForegroundColor(Color::DarkGrey),
+            Print("↑↓ move  / search  l lanes  v clear status  c clear  Enter p"),
+            ResetColor
+        )
+        .unwrap();
+        assert!(out.windows(expected.len()).any(|window| window == expected));
+    }
+
+    #[test]
+    fn search_and_empty_results_controls_fit_at_forty_columns() {
+        let charts = [meta("Alpha")];
+        let mut state = SelectorState {
+            query: "missing 界".into(),
+            lanes: Some(7),
+            clear_filter: Some(false),
+            ..Default::default()
+        };
+        state.refresh(&charts);
+
+        for (editing, search, notice) in [
+            (
+                false,
+                "Query: missing 界",
+                "No matches. Press c to clear filters.",
+            ),
+            (
+                true,
+                "/ editing | Query: missing 界",
+                "No matches. Enter/Esc, then c clears.",
+            ),
+        ] {
+            state.editing = editing;
+            let mut out = Vec::new();
+            draw_frame(
+                &mut out,
+                &charts,
+                &mut state,
+                &["[UNPLAYED]".into()],
+                (40, 12),
+                None,
+            )
+            .unwrap();
+
+            let mut expected = Vec::new();
+            queue!(
+                expected,
+                cursor::MoveTo(ROW_LEFT, 3),
+                Print("0 / 1 | Lanes: 7K | Clear: uncleared"),
+                cursor::MoveTo(ROW_LEFT, 4),
+                Print(search),
+                cursor::MoveTo(ROW_LEFT, LIST_TOP),
+                Print(notice),
+                cursor::MoveTo(0, 11)
+            )
+            .unwrap();
+            assert!(out.windows(expected.len()).any(|window| window == expected));
+        }
+    }
+
+    #[test]
     fn empty_results_render_conditions_and_no_stale_chart_details() {
         let mut chart = meta("Alpha");
         chart.meta.comment = "Selected chart comment".into();
@@ -865,8 +1302,8 @@ mod tests {
             )
             .unwrap();
         let output = String::from_utf8(out).unwrap();
-        assert!(output.contains("0 / 1 matches | Lanes: 7K | Query: missing"));
-        assert!(output.contains("No matching charts"));
+        assert!(output.contains("0 / 1 matches | Lanes: 7K | Clear: all | Query: missing"));
+        assert!(output.contains("No matching charts. Edit / search or press c to clear filters."));
         assert!(!output.contains("Selected chart comment"));
         assert!(!output.contains("Alpha"));
     }
@@ -1103,6 +1540,82 @@ mod tests {
     }
 
     #[test]
+    fn clear_filter_cycles_through_all_cleared_and_uncleared() {
+        let charts = vec![meta("Alpha"), meta("Beta"), meta("Gamma")];
+        let mut state = SelectorState::default();
+        state.set_clears(vec![Some(true), Some(false), None]);
+        state.refresh(&charts);
+        assert_eq!(state.indices, vec![0, 1, 2]);
+
+        state.key(KeyCode::Char('v'), &charts);
+        assert_eq!(state.clear_filter, Some(true));
+        assert_eq!(state.indices, vec![0]);
+
+        state.key(KeyCode::Char('v'), &charts);
+        assert_eq!(state.clear_filter, Some(false));
+        assert_eq!(state.indices, vec![1, 2]);
+
+        state.key(KeyCode::Char('v'), &charts);
+        assert_eq!(state.clear_filter, None);
+        assert_eq!(state.indices, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn clear_filter_shows_everything_when_records_are_unavailable() {
+        let charts = vec![meta("Alpha"), meta("Beta")];
+        let mut state = SelectorState::default();
+        state.refresh(&charts);
+        state.key(KeyCode::Char('v'), &charts);
+        assert_eq!(state.clear_filter, Some(true));
+        assert_eq!(state.indices, vec![0, 1]);
+    }
+
+    #[test]
+    fn c_resets_clear_filter_along_with_lanes_and_query() {
+        let mut charts = vec![meta("Alpha"), meta("Beta")];
+        charts[1].meta.lane_count = 7;
+        let mut state = SelectorState::default();
+        state.set_clears(vec![Some(true), None]);
+        state.refresh(&charts);
+        state.key(KeyCode::Char('v'), &charts);
+        state.key(KeyCode::Char('l'), &charts);
+        state.key(KeyCode::Char('/'), &charts);
+        state.key(KeyCode::Char('Z'), &charts);
+        state.key(KeyCode::Esc, &charts);
+        assert_eq!(state.clear_filter, Some(true));
+        assert_eq!(state.lanes, Some(5));
+        assert_eq!(state.query, "Z");
+        assert!(state.indices.is_empty());
+
+        state.key(KeyCode::Char('c'), &charts);
+        assert_eq!(state.clear_filter, None);
+        assert_eq!(state.lanes, None);
+        assert_eq!(state.query, "");
+        assert_eq!(state.indices, vec![0, 1]);
+    }
+
+    #[test]
+    fn status_line_reports_the_active_clear_filter() {
+        let charts = vec![meta("Alpha")];
+        let mut state = SelectorState::default();
+        state.set_clears(vec![Some(true)]);
+        state.refresh(&charts);
+        state.key(KeyCode::Char('v'), &charts);
+        let mut out = Vec::new();
+        SelectorFrame::default()
+            .draw_if_changed(
+                &mut out,
+                &charts,
+                &mut state,
+                &["[BEST 100.0% CLEAR]".into()],
+                (100, 24),
+            )
+            .unwrap();
+        let output = String::from_utf8(out).unwrap();
+        assert!(output.contains("Clear: cleared"));
+    }
+
+    #[test]
     fn selected_details_render_banner_and_sanitized_comment() {
         crossterm::style::force_color_output(true);
         let dir = tempdir();
@@ -1309,6 +1822,23 @@ mod tests {
         let mut m = meta("A");
         m.meta.bpm = 173.6;
         assert_eq!(format_badge(&m), "[5K NORMAL Lv3 BPM174]");
+    }
+
+    #[test]
+    fn load_clears_reports_best_clear_status_per_chart_or_none_when_unavailable() {
+        let charts = [meta("Alpha"), meta("Beta")];
+        assert_eq!(load_clears(&charts, None), Vec::<Option<bool>>::new());
+
+        let mut store = crate::results::Store::default();
+        let mut game = crate::game::Game::new(crate::chart::built_in(120.0, 0.0));
+        game.completed = true;
+        game.perfect = 3;
+        game.miss = 1;
+        store.record(&charts[0].identity, &game, false);
+        assert_eq!(load_clears(&charts, Some(&store)), vec![Some(false), None]);
+        (0..1000).for_each(|_| game.gauge.apply(crate::game::Judgment::Perfect));
+        store.record(&charts[0].identity, &game, false);
+        assert_eq!(load_clears(&charts, Some(&store)), vec![Some(true), None]);
     }
 
     pub(super) fn tempdir() -> PathBuf {

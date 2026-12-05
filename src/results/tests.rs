@@ -12,7 +12,13 @@ fn directory() -> PathBuf {
 }
 
 fn game(score: u32, combo: u32, perfect: u32, miss: u32) -> Game {
-    let mut game = Game::new(crate::chart::built_in(120.0, 0.0));
+    game_with_modifier(score, combo, perfect, miss, Modifier::Off)
+}
+
+fn game_with_modifier(score: u32, combo: u32, perfect: u32, miss: u32, modifier: Modifier) -> Game {
+    let mut chart = crate::chart::built_in(120.0, 0.0);
+    chart.apply_modifier(modifier, 0);
+    let mut game = Game::new(chart);
     game.completed = true;
     game.score = score;
     game.max_combo = combo;
@@ -70,6 +76,36 @@ fn best_values_improve_independently_and_latest_keeps_provenance() {
 }
 
 #[test]
+fn modifier_plays_share_records_and_the_latest_result_keeps_the_modifier() {
+    let mut store = Store::default();
+    let id = Identity::built_in(120.0);
+    store.record(&id, &game(1000, 10, 1, 1), false);
+    assert_eq!(store.get(&id).unwrap().latest.modifier, Modifier::Off);
+
+    let mirrored = game_with_modifier(900, 9, 1, 1, Modifier::Mirror);
+    store.record(&id, &mirrored, false);
+    let record = store.get(&id).unwrap();
+    assert_eq!(record.latest.modifier, Modifier::Mirror);
+    // Modifier plays share the same record as unmodified plays.
+    assert_eq!(record.best.score, 1000);
+}
+
+#[test]
+fn loading_results_without_a_modifier_field_defaults_to_off() {
+    let dir = directory();
+    let path = dir.join("results.json");
+    let id = Identity::built_in(120.0);
+    let json = format!(
+        r#"{{"records":{{"{}":{{"best":{{"score":1,"accuracy":1.0,"max_combo":1,"clear":false}},"latest":{{"score":1,"accuracy":1.0,"max_combo":1,"clear":false,"random_seed":null,"auto_keysound":false}}}}}}}}"#,
+        id.key
+    );
+    std::fs::write(&path, json).unwrap();
+    let store = Store::load(&path).unwrap();
+    assert_eq!(store.get(&id).unwrap().latest.modifier, Modifier::Off);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn interrupted_plays_do_not_create_or_overwrite_records() {
     let mut store = Store::default();
     let id = Identity::built_in(120.0);
@@ -119,6 +155,125 @@ fn persistence_round_trip_replaces_file_and_rejects_corrupt_storage() {
         Err(UpdateError::Read)
     ));
     assert_eq!(fs::read_to_string(&path).unwrap(), "broken");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn update_cached_merges_into_the_given_store_when_nothing_else_touched_the_file() {
+    let dir = directory();
+    let path = dir.join("results.json");
+    let id = Identity::built_in(120.0);
+    let mut store = Store::default();
+    assert!(
+        update_cached(&mut store, &path, &id, &game(100, 2, 2, 1), false)
+            .unwrap()
+            .is_none()
+    );
+    let first = store.get(&id).unwrap().clone();
+    let second = game(200, 3, 3, 1);
+    assert_eq!(
+        update_cached(&mut store, &path, &id, &second, true).unwrap(),
+        Some(first)
+    );
+    assert_eq!(store.get(&id).unwrap().best.score, 200);
+    assert_eq!(
+        Store::load(&path).unwrap().get(&id).unwrap().best.score,
+        200
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn update_cached_preserves_a_concurrent_replacement_with_the_same_mtime() {
+    let dir = directory();
+    let path = dir.join("results.json");
+    let id = Identity::built_in(120.0);
+    let other_id = Identity::built_in(99.0);
+
+    update(&path, &id, &game(100, 2, 2, 1), false).unwrap();
+    update(&path, &other_id, &game(400, 5, 5, 0), false).unwrap();
+    let mut store = Store::load(&path).unwrap();
+    let original = fs::metadata(&path).unwrap();
+    let modified = original.modified().unwrap();
+
+    update(&path, &other_id, &game(500, 5, 5, 0), false).unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    let replacement = fs::metadata(&path).unwrap();
+    assert_eq!(replacement.modified().unwrap(), modified);
+    assert_eq!(replacement.len(), original.len());
+
+    assert_eq!(
+        update_cached(&mut store, &path, &id, &game(200, 3, 3, 1), true)
+            .unwrap()
+            .map(|record| record.best.score),
+        Some(100)
+    );
+
+    let on_disk = Store::load(&path).unwrap();
+    assert_eq!(on_disk.get(&id).unwrap().best.score, 200);
+    assert_eq!(
+        on_disk.get(&other_id).unwrap().best.score,
+        500,
+        "the concurrent writer's record must survive our save"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn update_cached_restores_the_previous_record_when_the_save_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Root ignores directory write permissions, which would make this guard a no-op.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let dir = directory();
+    let path = dir.join("results.json");
+    let id = Identity::built_in(120.0);
+    let mut store = Store::default();
+    assert!(
+        update_cached(&mut store, &path, &id, &game(100, 2, 2, 1), false)
+            .unwrap()
+            .is_none()
+    );
+
+    // The results file itself is untouched (same mtime), but the directory can no
+    // longer hold a new temp file, so `Store::save` fails without a reload.
+    let original = std::fs::metadata(&dir).unwrap().permissions();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let result = update_cached(&mut store, &path, &id, &game(200, 3, 3, 1), true);
+    std::fs::set_permissions(&dir, original).unwrap();
+
+    assert!(matches!(result, Err(UpdateError::Write(Some(_)))));
+    // The cached store must still reflect the last persisted result, not the
+    // failed attempt, so a same-session retry is judged against reality.
+    assert_eq!(store.get(&id).unwrap().best.score, 100);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn interrupted_updates_skip_storage_and_return_no_previous_record() {
+    let dir = directory();
+    let path = dir.join("results.json");
+    let id = Identity::built_in(120.0);
+    let mut store = Store::default();
+    store.record(&id, &game(100, 2, 2, 1), false);
+    let mut interrupted = game(200, 3, 3, 1);
+    interrupted.completed = false;
+    fs::write(&path, "broken").unwrap();
+    assert!(update(&path, &id, &interrupted, false).unwrap().is_none());
+    assert!(update_cached(&mut store, &path, &id, &interrupted, false)
+        .unwrap()
+        .is_none());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "broken");
+    assert_eq!(store.get(&id).unwrap().best.score, 100);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

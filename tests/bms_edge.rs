@@ -56,6 +56,42 @@ fn header_only_file_still_reports_metadata() {
 }
 
 #[test]
+fn plain_wav_replaces_extended_sample_settings_but_keeps_wav_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("song.bms");
+    let replacement = dir.path().join("replacement.wav");
+    let original = dir.path().join("original.wav");
+    std::fs::write(&replacement, []).unwrap();
+    std::fs::write(&original, []).unwrap();
+    std::fs::write(
+        &path,
+        "\
+#EXWAV01 pvf 10000 -2000 22050 original.wav
+#WAVCMD 00 01 72
+#WAVCMD 01 01 50
+#WAVCMD 02 01 200
+#WAV01 replacement.wav
+#EXWAV01 p 10001 original.wav
+#00011:01
+",
+    )
+    .unwrap();
+
+    let chart = bms::load_with_seed(&path, 0.0, 1).unwrap();
+    assert_eq!(chart.notes[0].keysound, Some(1));
+    assert_eq!(chart.wav_paths[&1].as_ref(), replacement.as_path());
+    let settings = &chart.sample_settings[&1];
+    assert_eq!(
+        (settings.pan, settings.attenuation, settings.frequency),
+        (0, 0, None)
+    );
+    assert_eq!(
+        (settings.pitch, settings.volume, settings.length),
+        (Some(72), Some(50), Some(200))
+    );
+}
+
+#[test]
 fn utf8_bom_is_stripped_before_parsing() {
     let mut bytes = vec![0xEF, 0xBB, 0xBF];
     bytes.extend_from_slice(b"#TITLE BOM Test\n#BPM 140\n#00111:0100\n");
@@ -473,14 +509,16 @@ fn duplicate_normal_notes_use_the_last_keysound_on_both_sides() {
 
 #[test]
 fn duplicate_positions_merge_across_different_slot_counts() {
-    let path = write_text("#BPM 60\n#00111:010203\n#00111:000004000500\n#00112:06\n#00211:07\n");
+    let path =
+        write_text("#BPM 60\n#BASE 62\n#00111:0A0203\n#00111:00000a000500\n#00112:06\n#00211:07\n");
     let chart = bms::load(&path, 0.0).unwrap();
     let keysounds: Vec<_> = chart
         .notes
         .iter()
         .map(|note| note.keysound.unwrap())
         .collect();
-    assert_eq!(keysounds, vec![1, 6, 4, 5, 7]);
+    assert_eq!(keysounds, vec![10, 6, 36, 5, 7]);
+    assert!((chart.notes[2].time_ms - (4000.0 + 4000.0 / 3.0)).abs() < 1e-6);
 }
 
 #[test]
@@ -502,7 +540,9 @@ fn duplicate_long_note_endpoints_merge_before_pairing_on_both_sides() {
 #[test]
 fn duplicate_landmines_use_the_last_base36_damage_on_both_sides() {
     for channel in ["D1", "E1"] {
-        let path = write_text(&format!("#BPM 60\n#001{channel}:0A\n#001{channel}:ZZ00\n"));
+        let path = write_text(&format!(
+            "#BPM 60\n#BASE 62\n#001{channel}:0A\n#001{channel}:zz00\n"
+        ));
         let chart = bms::load(&path, 0.0).unwrap();
         let mines = &chart.mines;
         assert_eq!(mines[0].lane, if channel == "D1" { 0 } else { 5 });
@@ -701,5 +741,5 @@ fn simultaneous_mines_each_apply_damage_while_a_normal_note_still_scores() {
     assert_eq!(game.perfect, 2);
     assert_eq!(game.miss, 0);
     assert_eq!(game.combo, 1);
-    assert!(game.chart().mines.iter().all(|mine| mine.exploded));
+    assert!((0..game.chart().mines.len()).all(|i| game.mine_exploded(i)));
 }
