@@ -1309,7 +1309,7 @@ mod tests {
         let mut game = crate::game::Game::new(chart);
         game.hit(0, 1000.0);
         game.check_misses(5000.0);
-        assert!(game.chart().notes[0].hit);
+        assert!(game.note_state(0).hit);
         assert_eq!(game.perfect, 2);
         assert!(game.advance_completion(game.chart().duration_ms));
     }
