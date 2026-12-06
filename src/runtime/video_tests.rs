@@ -48,7 +48,10 @@ fn gameplay_draws_and_handles_keys_during_decoder_transitions() {
             layer: BgaLayer::Base,
         });
     }
-    let mut images = ImageBank::load(&chart.bmp_paths, &chart.bga, &chart.bga_extensions);
+    let mut images = {
+        let _lock = bga::load_calls_test_lock();
+        ImageBank::load(&chart.bmp_paths, &chart.bga, &chart.bga_extensions)
+    };
     let (starting, started) = channel();
     let (stopping, stopped) = channel();
     let (allow_start, start_gate) = channel();

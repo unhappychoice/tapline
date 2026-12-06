@@ -21,6 +21,8 @@ mod effect_timeline;
 mod image_file;
 mod presentation;
 #[cfg(test)]
+pub(crate) use image_file::load_calls_test_lock;
+#[cfg(test)]
 pub(crate) use presentation::load_bitmaps;
 pub(crate) use presentation::ChartImages;
 pub use presentation::{BgaAssetInput, Presentation};

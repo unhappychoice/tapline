@@ -15,7 +15,7 @@ pub(super) static LOAD_CALLS: AtomicUsize = AtomicUsize::new(0);
 // Presentation/ChartImages) must hold this lock, not just the ones asserting on LOAD_CALLS,
 // or an unrelated test's decode can skew the count.
 #[cfg(test)]
-pub(super) fn load_calls_test_lock() -> MutexGuard<'static, ()> {
+pub(crate) fn load_calls_test_lock() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(PoisonError::into_inner)
 }

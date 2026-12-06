@@ -788,11 +788,14 @@ fn revealing_video_panel_seeks_to_the_active_event_position() {
     };
     let game = Game::new(chart);
     for previously_visible in [false, true] {
-        let bank = ImageBank::load(
-            &HashMap::from([(1, path.clone())]),
-            &game.chart().bga,
-            &Extensions::default(),
-        );
+        let bank = {
+            let _lock = image_file::load_calls_test_lock();
+            ImageBank::load(
+                &HashMap::from([(1, path.clone())]),
+                &game.chart().bga,
+                &Extensions::default(),
+            )
+        };
         let wait_for = |time, channel, start| {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
@@ -862,7 +865,10 @@ fn late_video_reveal_recovers_last_frame_when_audio_outlasts_video() {
         layer: BgaLayer::Base,
         bmp_id: 1,
     }];
-    let bank = ImageBank::load(&HashMap::from([(1, path)]), &events, &Extensions::default());
+    let bank = {
+        let _lock = image_file::load_calls_test_lock();
+        ImageBank::load(&HashMap::from([(1, path)]), &events, &Extensions::default())
+    };
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(LayerImage::Video(frame)) = bank.layer(BgaLayer::Base, 5000.0) {
