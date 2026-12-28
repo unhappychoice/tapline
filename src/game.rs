@@ -522,7 +522,7 @@ impl Game {
     }
 
     pub(crate) fn average_offset_ms(&self) -> Option<f64> {
-        (self.timing_count > 0).then(|| self.timing_sum_ms / self.timing_count as f64)
+        (self.timing_count > 0).then_some(self.timing_sum_ms / self.timing_count as f64)
     }
 
     /// Record the judgment, updating score, combo, and visual feedback.
